@@ -1,0 +1,8 @@
+node_modules/
+out/
+input/*
+!input/.gitkeep
+.DS_Store
+.claude/
+macos/build/
+*.lacache
