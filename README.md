@@ -2,9 +2,11 @@
 
 # Living ASCII for macOS
 
-Turn a photo or illustration into an animated ASCII desktop. The native menu bar app uses Swift and Metal, supports a different image on each display, and plays a 12-second loop. The included web renderer can also export MP4 video.
+Turn a photo or illustration into a 12-second ASCII loop that plays behind your desktop icons. Choose a different image for each display from the menu bar. The [native Mac app](./macos/LivingAsciiWallpaper/) uses Swift and Metal and runs without a browser or Node.js.
 
-![Animated ASCII grass from the web renderer](./assets/readme/hero.webp)
+![The same grass image shown as a still, moving vector strokes and animated ASCII characters](./assets/readme/macos-preview.webp)
+
+*From left to right, the [grass sample](./examples/grass.png), **Grass** with vector strokes, and **Breeze** with ASCII characters. The Mac app’s Metal renderer produced both animations at 24 fps.*
 
 ## Build the Mac app
 
@@ -17,17 +19,20 @@ bash macos/build.sh
 open macos/build/LivingAsciiWallpaper.app
 ```
 
-Open the **ABC** menu in the menu bar. The app uses Chinese menu labels.
+Click the **ABC** icon in the menu bar. The controls are in Chinese. Each display can have its own image. The effect, character style, size and frame rate apply to all displays.
 
 | Goal | Menu choice |
 | --- | --- |
 | Pick a wallpaper for each monitor | **分屏壁纸** → **选择图片…** under the display name |
 | Share a wallpaper across connected displays | **为所有已连接屏幕选择图片…** |
-| Keep fine lines in a detailed illustration | **静图特效** → **微风轻拂**, then **经典多字符 ASCII** at **2×** |
-| Animate grass, fur or brush strokes | **静图特效** → **草浪摇曳** |
-| Reduce power use | **24 fps** with **桌面被遮挡时自动暂停** and **低电量模式自动暂停** enabled |
+| Try the Grass effect shown in the center | **静图特效** → **草浪摇曳**, then **连续矢量短线** at **2×** |
+| Try Breeze for fine lines, as shown on the right | **静图特效** → **微风轻拂**, then **经典多字符 ASCII** at **2×** |
+| Set the playback rate | Under **目标帧率**, choose **24**, **30** or **60 fps** |
+| Pause automatically | Enable **桌面被遮挡时自动暂停** for covered desktops and **低电量模式自动暂停** for Low Power Mode |
 
-Keep the source images in place. The app remembers their paths by display UUID and falls back to the shared image or bundled grass when a file is unavailable. All displays use one frame clock and one Metal command queue. Matching configurations share cached frames. The renderer can skip covered displays and clip drawing to exposed regions.
+Keep the source images in place. The app remembers each file path by display UUID. If a file becomes unavailable, that display temporarily uses the shared image or the bundled grass sample.
+
+The app keeps loops in memory by default. Displays share a playback clock and a Metal command queue, and matching configurations reuse the same loop. With occlusion detection enabled, the app skips fully covered displays and can limit drawing to exposed regions on the others.
 
 ## Run the Mac tests
 
@@ -41,7 +46,7 @@ bash macos/tests/test-visible-area.sh
 
 ## Web preview and video export
 
-From the repository root, use Node.js 18 or later.
+The optional web tool previews the animation in a browser and exports MP4 files. To run it, use Node.js 18 or later from the repository root.
 
 ```sh
 npm ci
@@ -58,7 +63,7 @@ For a video, add `&export=ascii,flow` to the image URL and keep the tab in front
 <summary><strong>All options</strong></summary>
 <br>
 
-All set in the URL, e.g. `?img=input/x.jpg&wind=20&amp=1.3`.
+Set options in the URL, for example `?img=input/x.jpg&wind=20&amp=1.3`.
 
 | Parameter | Default | What it does |
 |---|---|---|
@@ -76,12 +81,12 @@ All set in the URL, e.g. `?img=input/x.jpg&wind=20&amp=1.3`.
 | `loop` | `12` | Loop length in seconds |
 | `fps` | `30` | Export frame rate |
 | `t` | — | Freeze at a point in the loop (0–1), for stills |
-| `export` | — | `ascii`, `flow` or both: render one loop and encode MP4s |
-
-Space pauses.
+| `export` | — | Render one loop as `ascii`, `flow` or both and encode the result as MP4 |
 
 </details>
 
-## Credits
+## Credits and license
 
-Based on [living-ascii by Yusen](https://github.com/yusen-dev/living-ascii). This repository adds the native macOS app and extends the web renderer. See the [MIT license](./LICENSE).
+[Yusen’s living-ascii](https://github.com/yusen-dev/living-ascii) inspired the grass animation and provided the [sample image](https://github.com/yusen-dev/living-ascii/blob/main/examples/grass.png) shown above. This project implements the native macOS app in Swift and Metal, including its own renderer, menu bar controls and multi-display playback.
+
+The optional [web renderer](./src/) adapts code from Yusen’s project. The [local server](./server.mjs), [loop checker](./scripts/check-loop.mjs) and web preview illustrations also come from that repository. See the [MIT license](./LICENSE).
