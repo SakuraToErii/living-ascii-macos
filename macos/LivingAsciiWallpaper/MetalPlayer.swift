@@ -1,4 +1,5 @@
 import Foundation
+import os
 import IOSurface
 import Metal
 import QuartzCore
@@ -35,18 +36,93 @@ private struct PlanarApplyUniforms {
     var isDelta: UInt32
 }
 
+struct BreezeGlyphStream {
+    private let keyframes: MmapBuffer<UInt8>
+    private let patches: MmapBuffer<UInt32>
+    private let keyOffsets: [Int]
+    private let patchOffsets: [Int]
+
+    struct Builder {
+        private var keyframes = [UInt8]()
+        private var patches = [UInt32]()
+        private var keyOffsets = [Int]()
+        private var patchOffsets = [0]
+        private var previous: [UInt8]
+
+        init(cellCount: Int) {
+            precondition(cellCount < 1 << 24)
+            previous = Array(repeating: 0, count: cellCount)
+        }
+
+        mutating func append(_ glyphs: UnsafeBufferPointer<UInt8>) {
+            let start = patches.count
+            var keyframe = keyOffsets.count.isMultiple(of: 48)
+            if !keyframe {
+                for i in glyphs.indices where previous[i] != glyphs[i] {
+                    patches.append(UInt32(i) << 8 | UInt32(glyphs[i]))
+                    if (patches.count - start) * MemoryLayout<UInt32>.stride >= glyphs.count {
+                        patches.removeSubrange(start...)
+                        keyframe = true
+                        break
+                    }
+                }
+            }
+            keyOffsets.append(keyframe ? keyframes.count : -1)
+            if keyframe { keyframes.append(contentsOf: glyphs) }
+            patchOffsets.append(patches.count)
+            previous.withUnsafeMutableBufferPointer { _ = $0.update(from: glyphs) }
+        }
+
+        func finish() throws -> BreezeGlyphStream {
+            guard let keys = MmapBuffer<UInt8>(count: keyframes.count),
+                  let changes = MmapBuffer<UInt32>(count: patches.count) else {
+                throw PlayerError.textureFailed("Breeze glyph stream")
+            }
+            keys.baseAddress.initialize(from: keyframes, count: keyframes.count)
+            if !patches.isEmpty { changes.baseAddress.initialize(from: patches, count: patches.count) }
+            return BreezeGlyphStream(keyframes: keys, patches: changes, keyOffsets: keyOffsets, patchOffsets: patchOffsets)
+        }
+    }
+
+    var allocatedBytes: Int {
+        keyframes.byteLength + patches.byteLength + (keyOffsets.capacity + patchOffsets.capacity) * MemoryLayout<Int>.stride
+    }
+
+    func decode(_ frame: Int, after previous: Int, into glyphs: MmapBuffer<UInt8>) {
+        var start = frame
+        if frame != previous + 1 || keyOffsets[frame] >= 0 {
+            while keyOffsets[start] < 0 { start -= 1 }
+            memcpy(glyphs.baseAddress, keyframes.baseAddress + keyOffsets[start], glyphs.count)
+        }
+        // Patches are ordered across frames, so a seek can replay one contiguous range.
+        let patchBase = patches.baseAddress
+        let dstBase = glyphs.baseAddress
+        for i in patchOffsets[start]..<patchOffsets[frame + 1] {
+            let patch = patchBase[i]
+            dstBase[Int(patch >> 8)] = UInt8(truncatingIfNeeded: patch)
+        }
+    }
+}
+
+struct BreezeUnpackUniforms {
+    let cellStepUv: SIMD2<Float>
+    let glyphBoost: Float
+    let highlightBoost: Float
+}
+
 struct BreezeLayers {
     let atlas: MTLTexture
     let detail: MTLTexture
-    let motion: MTLTexture
+    let motionBuffer: MTLBuffer
+    let motionRowBytes: Int
     let cells: MTLBuffer
-    let glyphIndices: MTLBuffer
+    let unpack: BreezeUnpackUniforms
+    let glyphs: BreezeGlyphStream
     let colourSamples: Int
     let frameCount: Int
-    let pipeline: MTLRenderPipelineState
 
     var allocatedBytes: UInt64 {
-        UInt64(atlas.allocatedSize + detail.allocatedSize + motion.allocatedSize + cells.allocatedSize + glyphIndices.allocatedSize)
+        UInt64(atlas.allocatedSize + detail.allocatedSize + motionBuffer.allocatedSize + cells.allocatedSize + glyphs.allocatedBytes)
     }
 }
 
@@ -62,54 +138,215 @@ private struct BreezePlayback {
     var phase: Float
 }
 
-final class MetalPlayer {
-    // A drawable's backing may be replaced between presentations. Never load an
-    // unknown texture, or hold a drawable alive while waiting for its next turn.
-    private final class RenderedSurface {
-        weak var texture: MTLTexture?
-        let seed: UInt32
-        init(_ texture: MTLTexture, seed: UInt32) {
-            self.texture = texture
-            self.seed = seed
+// Render resources are first accessed on the serial render queue. Only the baker uses breezeAtlases.
+final class MetalSharedResources {
+    private let device: MTLDevice
+    private let library: MTLLibrary
+
+    init(device: MTLDevice, library: MTLLibrary) {
+        self.device = device
+        self.library = library
+    }
+
+    lazy var pixelPSO = blitPipeline("blitPixelFragment")
+    lazy var vectorPSO = blitPipeline("blitVectorFragment")
+    lazy var charsPSO = blitPipeline("blitCharsFragment")
+    lazy var nativeCharsPSO = blitPipeline("blitNativeCharsFragment")
+    lazy var breezeBlitPSO = blitPipeline("blitBreezeFragment")
+    lazy var breezeUnpackPSO = computePipeline("unpackBreezeCellsKernel")
+    lazy var applyPlanarPSO = computePipeline("applyPlanarDeltaKernel")
+    lazy var pixelAtlas = GlyphData.buildPixelAtlas(device: device)
+    lazy var dotRadiiBuf = GlyphData.dotRadii.withUnsafeBytes {
+        device.makeBuffer(bytes: $0.baseAddress!, length: $0.count, options: .storageModeShared)
+    }
+
+    typealias CharsAtlas = (texture: MTLTexture, cellW: Int, cellH: Int, isBitmap: Bool)
+    private var charsAtlases: [SIMD3<Int>: CharsAtlas] = [:]
+    private var breezeAtlases: [Int: MTLTexture] = [:]
+
+    func charsAtlas(scale: Int, width: Int, height: Int) -> CharsAtlas? {
+        let key = SIMD3(scale, width, height)
+        if let atlas = charsAtlases[key] { return atlas }
+        let atlas = GlyphData.buildCharsAtlas(device: device, scale: scale, physicalCellW: width, physicalCellH: height)
+        charsAtlases[key] = atlas
+        return atlas
+    }
+
+    func breezeAtlas(scale: Int) -> MTLTexture? {
+        if let atlas = breezeAtlases[scale] { return atlas }
+        let atlas = GlyphData.buildBreezeAtlas(device: device, scale: scale)
+        breezeAtlases[scale] = atlas
+        return atlas
+    }
+
+    private func computePipeline(_ name: String) -> Result<MTLComputePipelineState, Error> {
+        Result {
+            guard let function = library.makeFunction(name: name) else {
+                throw PlayerError.pipelineFailed("missing shader \(name)")
+            }
+            return try device.makeComputePipelineState(function: function)
         }
     }
 
-    private let surfaceLock = NSLock()
-    private var renderedSurfaces: [RenderedSurface] = []
-
-    private func canLoad(_ texture: MTLTexture, on command: MTLCommandBuffer) -> Bool {
-        guard let surface = texture.iosurface else { return false }
-        let seed = IOSurfaceGetSeed(surface)
-        surfaceLock.lock()
-        let reusable = renderedSurfaces.contains { $0.texture === texture && $0.seed == seed }
-        renderedSurfaces.removeAll { $0.texture == nil || $0.texture === texture }
-        surfaceLock.unlock()
-        command.addCompletedHandler { [weak self, weak texture] completed in
-            guard completed.status == .completed, let self, let texture else { return }
-            let entry = RenderedSurface(texture, seed: IOSurfaceGetSeed(surface))
-            self.surfaceLock.lock()
-            self.renderedSurfaces.append(entry)
-            self.surfaceLock.unlock()
+    private func blitPipeline(_ fragment: String) -> Result<MTLRenderPipelineState, Error> {
+        Result {
+            guard let vertex = library.makeFunction(name: "fullscreenVertex"),
+                  let function = library.makeFunction(name: fragment) else {
+                throw PlayerError.pipelineFailed("missing shader fullscreenVertex/\(fragment)")
+            }
+            let descriptor = MTLRenderPipelineDescriptor()
+            descriptor.vertexFunction = vertex
+            descriptor.fragmentFunction = function
+            descriptor.colorAttachments[0].pixelFormat = .bgra8Unorm
+            return try device.makeRenderPipelineState(descriptor: descriptor)
         }
-        return reusable
+    }
+}
+
+private final class BreezeCache {
+    let layers: BreezeLayers
+    let cells: MTLBuffer
+    let motion: MTLTexture
+    private let currentGlyphs: MmapBuffer<UInt8>
+    private let glyphBuffers: [MTLBuffer]
+    private var lastGlyphFrame = -1
+    private var glyphSlot = 0
+    private var activeColourSlots = [-1, -1, -1]
+    var glyphs: MTLBuffer { glyphBuffers[glyphSlot] }
+
+    init(device: MTLDevice, layers: BreezeLayers, cols: Int, rows: Int, scale: Int) throws {
+        self.layers = layers
+        let count = cols * rows
+        let descriptor = MTLTextureDescriptor()
+        descriptor.textureType = .type3D
+        descriptor.pixelFormat = .rg8Snorm
+        descriptor.width = scale > 1 ? (cols + 1) / 2 : 1
+        descriptor.height = scale > 1 ? (rows + 1) / 2 : 1
+        descriptor.depth = scale > 1 ? 3 : 1
+        descriptor.storageMode = .private
+        descriptor.usage = .shaderRead
+        guard let motion = device.makeTexture(descriptor: descriptor),
+              let cells = device.makeBuffer(length: 3 * count * MemoryLayout<SIMD2<UInt32>>.stride, options: .storageModePrivate),
+              let currentGlyphs = MmapBuffer<UInt8>(count: count) else {
+            throw PlayerError.textureFailed("Breeze playback cache")
+        }
+        self.motion = motion
+        self.cells = cells
+        self.currentGlyphs = currentGlyphs
+        glyphBuffers = try (0..<3).map { _ in
+            guard let buffer = device.makeBuffer(length: count, options: [.storageModeShared, .cpuCacheModeWriteCombined]) else {
+                throw PlayerError.textureFailed("Breeze glyph buffer")
+            }
+            return buffer
+        }
+    }
+
+    func prepareGlyphs(_ frame: Int) {
+        guard frame != lastGlyphFrame else { return }
+        layers.glyphs.decode(frame, after: lastGlyphFrame, into: currentGlyphs)
+        glyphSlot = (glyphSlot + 1) % glyphBuffers.count
+        memcpy(glyphs.contents(), currentGlyphs.baseAddress, currentGlyphs.count)
+        lastGlyphFrame = frame
+    }
+
+    func prepareColours(_ frame: Int, on command: MTLCommandBuffer, resources: MetalSharedResources,
+                        cols: Int, rows: Int) throws -> Int {
+        let current = frame * layers.colourSamples / layers.frameCount
+        let next = (current + 1) % layers.colourSamples
+        let cached = activeColourSlots.firstIndex(of: current)
+        let slot = cached ?? 0
+        let nextSlot = (slot + 1) % 3
+        if cached != nil && activeColourSlots[nextSlot] == next { return slot }
+
+        let pipeline = try resources.breezeUnpackPSO.get()
+        guard let encoder = command.makeComputeCommandEncoder() else {
+            throw PlayerError.pipelineFailed("Breeze unpack encoder")
+        }
+        encoder.setComputePipelineState(pipeline)
+        encoder.setBuffer(layers.cells, offset: 0, index: 0)
+        encoder.setBuffer(cells, offset: 0, index: 1)
+        var uniforms = layers.unpack
+        encoder.setBytes(&uniforms, length: MemoryLayout<BreezeUnpackUniforms>.stride, index: 2)
+        func unpack(_ sample: Int, into index: Int) {
+            let count = cols * rows
+            var offsets = SIMD2(UInt32(sample * count), UInt32(index * count))
+            encoder.setBytes(&offsets, length: MemoryLayout<SIMD2<UInt32>>.stride, index: 3)
+            encoder.dispatchThreads(MTLSize(width: cols, height: rows, depth: 1),
+                                    threadsPerThreadgroup: MTLSize(width: 16, height: 8, depth: 1))
+        }
+        if cached == nil { unpack(current, into: slot) }
+        unpack(next, into: nextSlot)
+        encoder.endEncoding()
+
+        if motion.depth > 1 {
+            guard let blit = command.makeBlitCommandEncoder() else {
+                throw PlayerError.pipelineFailed("Breeze motion encoder")
+            }
+            func copyMotion(_ sample: Int, into index: Int) {
+                let sliceBytes = layers.motionRowBytes * motion.height
+                blit.copy(from: layers.motionBuffer, sourceOffset: sample * sliceBytes,
+                          sourceBytesPerRow: layers.motionRowBytes, sourceBytesPerImage: sliceBytes,
+                          sourceSize: MTLSize(width: motion.width, height: motion.height, depth: 1),
+                          to: motion, destinationSlice: 0, destinationLevel: 0,
+                          destinationOrigin: MTLOrigin(x: 0, y: 0, z: index))
+            }
+            if cached == nil { copyMotion(current, into: slot) }
+            copyMotion(next, into: nextSlot)
+            blit.endEncoding()
+        }
+        if cached == nil {
+            activeColourSlots[0] = current
+            activeColourSlots[2] = -1
+        }
+        activeColourSlots[nextSlot] = next
+        return slot
+    }
+}
+
+final class MetalPlayer {
+    private typealias SurfaceSeed = (id: IOSurfaceID, seed: UInt32)
+    private let renderedSurfaces = OSAllocatedUnfairLock(initialState: [SurfaceSeed]())
+    private let pass = MTLRenderPassDescriptor()
+
+    struct SurfaceUpdate {
+        let player: MetalPlayer
+        let surface: IOSurfaceRef
+
+        func complete() {
+            let entry = (IOSurfaceGetID(surface), IOSurfaceGetSeed(surface))
+            player.renderedSurfaces.withLock { surfaces in
+                if let index = surfaces.firstIndex(where: { $0.id == entry.0 }) {
+                    surfaces[index] = entry
+                } else {
+                    if surfaces.count == 3 { surfaces.removeFirst() }
+                    surfaces.append(entry)
+                }
+            }
+        }
+    }
+
+    private func canLoad(_ texture: MTLTexture) -> (reusable: Bool, update: SurfaceUpdate?) {
+        guard let surface = texture.iosurface else { return (false, nil) }
+        let id = IOSurfaceGetID(surface)
+        let seed = IOSurfaceGetSeed(surface)
+        let reusable = renderedSurfaces.withLock { surfaces in
+            guard let index = surfaces.firstIndex(where: { $0.id == id }) else { return false }
+            return surfaces.remove(at: index).seed == seed
+        }
+        return (reusable, SurfaceUpdate(player: self, surface: surface))
     }
 
     let device: MTLDevice
     let commandQueue: MTLCommandQueue
     private let frameSource: FrameLoopSource?
-    private let breeze: BreezeLayers?
+    private let breeze: BreezeCache?
     let gridWidth: Int
     let gridHeight: Int
     let scale: Int
     let cols: Int
     let rows: Int
 
-    private let pixelPSO: MTLRenderPipelineState
-    private let vectorPSO: MTLRenderPipelineState
-    private let charsPSO: MTLRenderPipelineState
-    private let nativeCharsPSO: MTLRenderPipelineState
-    private let applyPlanarPSO: MTLComputePipelineState
-
+    private let resources: MetalSharedResources
     private let directLoopBuffer: MTLBuffer? // zero-copy GPU buffer directly over InMemoryFrameLoop MmapBuffer
     private let stagingBuffers: [MTLBuffer] // triple-buffered write-combined linear shared buffers
     private let gpuPackedBuf: MTLBuffer?    // private GPU buffer reconstructed by applyPlanarDeltaKernel
@@ -118,26 +355,13 @@ final class MetalPlayer {
     private var cpuPlanarScratch: UnsafeMutableRawPointer? = nil
     private var cpuDeltaScratch: UnsafeMutableRawPointer? = nil
 
-    private let pixelAtlas: MTLTexture
-    private var charsAtlas: MTLTexture
-    private var charsCellW: Int
-    private var charsCellH: Int
-    private var charsIsBitmap: Bool
-    private let dotRadiiBuf: MTLBuffer
+    private var charsAtlas: MetalSharedResources.CharsAtlas?
+    private var targetCharsCellW: Int
+    private var targetCharsCellH: Int
 
-    private let metricsLock = NSLock()
-    private var _lastGpuTimeMs: Double = 0
-    private var _lastCpuEncodeTimeMs: Double = 0
-    var lastGpuTimeMs: Double {
-        metricsLock.lock()
-        defer { metricsLock.unlock() }
-        return _lastGpuTimeMs
-    }
-    var lastCpuEncodeTimeMs: Double {
-        metricsLock.lock()
-        defer { metricsLock.unlock() }
-        return _lastCpuEncodeTimeMs
-    }
+    private let metrics = OSAllocatedUnfairLock(initialState: (gpu: 0.0, cpu: 0.0))
+    var lastGpuTimeMs: Double { metrics.withLock { $0.gpu } }
+    var lastCpuEncodeTimeMs: Double { metrics.withLock { $0.cpu } }
 
     convenience init(
         device: MTLDevice,
@@ -148,7 +372,8 @@ final class MetalPlayer {
         scale: Int,
         physicalOutputWidth: Int? = nil,
         physicalOutputHeight: Int? = nil,
-        commandQueue: MTLCommandQueue? = nil
+        commandQueue: MTLCommandQueue? = nil,
+        sharedResources: MetalSharedResources? = nil
     ) throws {
         try self.init(
             device: device,
@@ -159,7 +384,8 @@ final class MetalPlayer {
             scale: scale,
             physicalOutputWidth: physicalOutputWidth,
             physicalOutputHeight: physicalOutputHeight,
-            commandQueue: commandQueue
+            commandQueue: commandQueue,
+            sharedResources: sharedResources
         )
     }
 
@@ -173,7 +399,8 @@ final class MetalPlayer {
         scale: Int,
         physicalOutputWidth: Int? = nil,
         physicalOutputHeight: Int? = nil,
-        commandQueue: MTLCommandQueue? = nil
+        commandQueue: MTLCommandQueue? = nil,
+        sharedResources: MetalSharedResources? = nil
     ) throws {
         self.device = device
         guard let queue = commandQueue ?? device.makeCommandQueue() else {
@@ -182,7 +409,6 @@ final class MetalPlayer {
         self.commandQueue = queue
         precondition(frameSource != nil || breeze != nil)
         self.frameSource = frameSource
-        self.breeze = breeze
         self.gridWidth = gridWidth
         self.gridHeight = gridHeight
         self.scale = max(1, min(4, scale))
@@ -191,15 +417,17 @@ final class MetalPlayer {
         self.cols = frameSource?.cols ?? (gridWidth + cellWidth - 1) / cellWidth
         self.rows = frameSource?.rows ?? (gridHeight + cellHeight - 1) / cellHeight
 
-        self.pixelPSO = try Self.makeBlitPipeline(device: device, library: library, fragment: "blitPixelFragment")
-        self.vectorPSO = try Self.makeBlitPipeline(device: device, library: library, fragment: "blitVectorFragment")
-        self.charsPSO = try Self.makeBlitPipeline(device: device, library: library, fragment: "blitCharsFragment")
-        self.nativeCharsPSO = try Self.makeBlitPipeline(device: device, library: library, fragment: "blitNativeCharsFragment")
-
-        guard let planarFn = library.makeFunction(name: "applyPlanarDeltaKernel") else {
-            throw PlayerError.pipelineFailed("missing shader applyPlanarDeltaKernel")
+        resources = sharedResources ?? MetalSharedResources(device: device, library: library)
+        if let breeze {
+            self.breeze = try BreezeCache(device: device, layers: breeze, cols: cols, rows: rows, scale: self.scale)
+        } else {
+            self.breeze = nil
         }
-        self.applyPlanarPSO = try device.makeComputePipelineState(function: planarFn)
+        pass.colorAttachments[0].storeAction = .store
+        let ratioX = max(1, Double(physicalOutputWidth ?? gridWidth) / Double(gridWidth))
+        let ratioY = max(1, Double(physicalOutputHeight ?? gridHeight) / Double(gridHeight))
+        targetCharsCellW = Int(ceil(Double(cellWidth) * ratioX))
+        targetCharsCellH = Int(ceil(Double(cellHeight) * ratioY))
 
         if let memLoop = frameSource as? InMemoryFrameLoop,
            let directBuf = memLoop.makeZeroCopyMetalBuffer(device: device) {
@@ -236,49 +464,6 @@ final class MetalPlayer {
             self.stagingBuffers = []
             self.gpuPackedBuf = nil
         }
-
-        guard let pAtlas = GlyphData.buildPixelAtlas(device: device) else {
-            throw PlayerError.textureFailed("pixelAtlas")
-        }
-        self.pixelAtlas = pAtlas
-
-        // Size charsAtlas to display's physical cell size so Retina/5K typography is razor-sharp
-        let baseCellW = GlyphData.cellW * self.scale
-        let baseCellH = GlyphData.cellH * self.scale
-        let physCellW: Int?
-        let physCellH: Int?
-        if let pw = physicalOutputWidth, let ph = physicalOutputHeight, pw > gridWidth || ph > gridHeight {
-            let ratioX = Double(pw) / Double(max(1, gridWidth))
-            let ratioY = Double(ph) / Double(max(1, gridHeight))
-            physCellW = Int(ceil(Double(baseCellW) * ratioX))
-            physCellH = Int(ceil(Double(baseCellH) * ratioY))
-        } else {
-            physCellW = nil
-            physCellH = nil
-        }
-
-        guard let cAtlas = GlyphData.buildCharsAtlas(
-            device: device,
-            scale: self.scale,
-            physicalCellW: physCellW,
-            physicalCellH: physCellH
-        ) else {
-            throw PlayerError.textureFailed("charsAtlas")
-        }
-        self.charsAtlas = cAtlas.texture
-        self.charsCellW = cAtlas.cellW
-        self.charsCellH = cAtlas.cellH
-        self.charsIsBitmap = cAtlas.isBitmap
-
-        var radii = GlyphData.dotRadii
-        guard let rBuf = device.makeBuffer(
-            bytes: &radii,
-            length: radii.count * MemoryLayout<Float>.stride,
-            options: .storageModeShared
-        ) else {
-            throw PlayerError.textureFailed("dotRadiiBuf")
-        }
-        self.dotRadiiBuf = rBuf
     }
 
     deinit {
@@ -287,31 +472,20 @@ final class MetalPlayer {
     }
 
     func updateCharsAtlasIfNeeded(physicalOutputWidth: Int, physicalOutputHeight: Int) {
-        if scale == 1 && physicalOutputWidth <= gridWidth && physicalOutputHeight <= gridHeight {
-            return
-        }
         let baseCellW = GlyphData.cellW * scale
         let baseCellH = GlyphData.cellH * scale
         let ratioX = max(1.0, Double(physicalOutputWidth) / Double(max(1, gridWidth)))
         let ratioY = max(1.0, Double(physicalOutputHeight) / Double(max(1, gridHeight)))
         let targetW = Int(ceil(Double(baseCellW) * ratioX))
         let targetH = Int(ceil(Double(baseCellH) * ratioY))
-        if targetW == charsCellW && targetH == charsCellH { return }
-        if let updated = GlyphData.buildCharsAtlas(
-            device: device,
-            scale: scale,
-            physicalCellW: targetW,
-            physicalCellH: targetH
-        ) {
-            self.charsAtlas = updated.texture
-            self.charsCellW = updated.cellW
-            self.charsCellH = updated.cellH
-            self.charsIsBitmap = updated.isBitmap
-        }
+        if targetW == targetCharsCellW && targetH == targetCharsCellH { return }
+        targetCharsCellW = targetW
+        targetCharsCellH = targetH
+        charsAtlas = nil
     }
 
     private enum PreparedFrame {
-        case breeze(BreezeLayers, Int)
+        case breeze(BreezeCache, Int)
         case readyBuffer(MTLBuffer, cellOffset: UInt32)
         case applyPlanar(staging: MTLBuffer, destination: MTLBuffer, isDelta: Bool, frame: Int)
     }
@@ -324,8 +498,10 @@ final class MetalPlayer {
 
     private func prepareFrame(_ frameIndex: Int, style: GlyphStyle) throws -> PreparedFrame {
         if style == .chars, let breeze {
-            let count = breeze.frameCount
-            return .breeze(breeze, ((frameIndex % count) + count) % count)
+            let count = breeze.layers.frameCount
+            let frame = ((frameIndex % count) + count) % count
+            breeze.prepareGlyphs(frame)
+            return .breeze(breeze, frame)
         }
         guard let frameSource else { throw PlayerError.textureFailed("Missing cell loop") }
         let count = max(1, frameSource.frameCount)
@@ -425,41 +601,47 @@ final class MetalPlayer {
         return SIMD2(Float(columns) / Float(target.width), Float(lines) / Float(target.height))
     }
 
-    private func encodePrepared(_ prepared: PreparedFrame, on cmd: MTLCommandBuffer, targetTex: MTLTexture, style: GlyphStyle, regions: [MTLScissorRect]) {
-        if case .applyPlanar(let staging, let destination, let isDelta, let frame) = prepared {
-            encodeApplyPlanar(cmd: cmd, planarBuf: staging, packedBuf: destination, isDelta: isDelta)
+    private func encodePrepared(_ prepared: PreparedFrame, on cmd: MTLCommandBuffer, targetTex: MTLTexture,
+                                style: GlyphStyle, regions: [MTLScissorRect]) throws {
+        var slot = 0
+        switch prepared {
+        case .applyPlanar(let staging, let destination, let isDelta, let frame):
+            try encodeApplyPlanar(cmd: cmd, planarBuf: staging, packedBuf: destination, isDelta: isDelta)
             lastDecodedFrameIndex = frame
+        case .breeze(let cache, let frame):
+            slot = try cache.prepareColours(frame, on: cmd, resources: resources, cols: cols, rows: rows)
+        case .readyBuffer: break
         }
-        let pass = MTLRenderPassDescriptor()
         pass.colorAttachments[0].texture = targetTex
         pass.colorAttachments[0].loadAction = regions.isEmpty ? .dontCare : .load
-        pass.colorAttachments[0].storeAction = .store
-        guard let encoder = cmd.makeRenderCommandEncoder(descriptor: pass) else { return }
+        let renderEncoder = cmd.makeRenderCommandEncoder(descriptor: pass)
+        pass.colorAttachments[0].texture = nil
+        guard let encoder = renderEncoder else { throw PlayerError.pipelineFailed("render encoder") }
+        defer { encoder.endEncoding() }
         switch prepared {
-        case .breeze(let layers, let frame):
-            let cellWidth = GlyphData.cellW * scale
+        case .breeze(let cache, let frame):
+            let layers = cache.layers
             let time = frame * layers.colourSamples
-            let current = time / layers.frameCount
-            let next = (current + 1) % layers.colourSamples
+            let blend = Float(time % layers.frameCount) / Float(layers.frameCount)
             var playback = BreezePlayback(
                 cellsPerPixel: textCellsPerPixel(targetTex),
-                currentOffset: UInt32(current * cols * rows), nextOffset: UInt32(next * cols * rows),
-                glyphOffset: UInt32(frame * cols * rows), columns: UInt32(cols), cellWidth: UInt32(cellWidth),
-                blend: Float(time % layers.frameCount) / Float(layers.frameCount),
-                motionScale: SIMD2(0.5 / Float(layers.motion.width), 0.5 / Float(layers.motion.height)),
-                phase: Float(frame) / Float(layers.frameCount) + 0.5 / Float(layers.colourSamples)
+                currentOffset: UInt32(slot * cols * rows), nextOffset: UInt32((slot + 1) % 3 * cols * rows),
+                glyphOffset: 0, columns: UInt32(cols), cellWidth: UInt32(GlyphData.cellW * scale),
+                blend: blend,
+                motionScale: SIMD2(0.5 / Float(cache.motion.width), 0.5 / Float(cache.motion.height)),
+                phase: (Float(slot) + 0.5 + blend) / 3
             )
-            encoder.setRenderPipelineState(layers.pipeline)
+            encoder.setRenderPipelineState(try resources.breezeBlitPSO.get())
             encoder.setFragmentBytes(&playback, length: MemoryLayout<BreezePlayback>.stride, index: 0)
-            encoder.setFragmentBuffer(layers.cells, offset: 0, index: 1)
-            encoder.setFragmentBuffer(layers.glyphIndices, offset: 0, index: 2)
+            encoder.setFragmentBuffer(cache.cells, offset: 0, index: 1)
+            encoder.setFragmentBuffer(cache.glyphs, offset: 0, index: 2)
             encoder.setFragmentTexture(layers.atlas, index: 0)
             encoder.setFragmentTexture(layers.detail, index: 1)
-            encoder.setFragmentTexture(layers.motion, index: 2)
+            encoder.setFragmentTexture(cache.motion, index: 2)
         case .readyBuffer(let buffer, let offset):
-            bindCells(encoder, packedBuf: buffer, cellOffset: offset, targetTex: targetTex, style: style)
+            try bindCells(encoder, packedBuf: buffer, cellOffset: offset, targetTex: targetTex, style: style)
         case .applyPlanar(_, let destination, _, _):
-            bindCells(encoder, packedBuf: destination, cellOffset: 0, targetTex: targetTex, style: style)
+            try bindCells(encoder, packedBuf: destination, cellOffset: 0, targetTex: targetTex, style: style)
         }
         if regions.isEmpty {
             encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
@@ -469,11 +651,11 @@ final class MetalPlayer {
                 encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
             }
         }
-        encoder.endEncoding()
     }
 
-    private func encodeApplyPlanar(cmd: MTLCommandBuffer, planarBuf: MTLBuffer, packedBuf: MTLBuffer, isDelta: Bool) {
-        guard let enc = cmd.makeComputeCommandEncoder() else { return }
+    private func encodeApplyPlanar(cmd: MTLCommandBuffer, planarBuf: MTLBuffer, packedBuf: MTLBuffer, isDelta: Bool) throws {
+        let applyPlanarPSO = try resources.applyPlanarPSO.get()
+        guard let enc = cmd.makeComputeCommandEncoder() else { throw PlayerError.pipelineFailed("planar encoder") }
         let cellCount = cols * rows
         var u = PlanarApplyUniforms(cellCount: UInt32(cellCount), isDelta: isDelta ? 1 : 0)
         enc.setComputePipelineState(applyPlanarPSO)
@@ -490,15 +672,7 @@ final class MetalPlayer {
     }
 
     func recordGpuTimeMs(_ ms: Double) {
-        metricsLock.lock()
-        _lastGpuTimeMs = ms
-        metricsLock.unlock()
-    }
-
-    private func recordCpuEncodeTimeMs(_ ms: Double) {
-        metricsLock.lock()
-        _lastCpuEncodeTimeMs = ms
-        metricsLock.unlock()
+        metrics.withLock { $0.gpu = ms }
     }
 
     @discardableResult
@@ -508,6 +682,8 @@ final class MetalPlayer {
         to metalLayer: CAMetalLayer,
         on commandBuffer: MTLCommandBuffer,
         regions: [MTLScissorRect] = [],
+        registerCompletion: ((SurfaceUpdate) -> Void)? = nil,
+        retainResources: ((MetalPlayer, CAMetalDrawable) -> Void)? = nil,
         onPresented: ((Double) -> Void)? = nil
     ) -> Bool {
         autoreleasepool {
@@ -518,18 +694,29 @@ final class MetalPlayer {
             let outH = dstTex.height
             guard outW > 0 && outH > 0 else { return false }
 
-            updateCharsAtlasIfNeeded(physicalOutputWidth: outW, physicalOutputHeight: outH)
-
-            let prepared: PreparedFrame
+            if style == .chars && breeze == nil {
+                updateCharsAtlasIfNeeded(physicalOutputWidth: outW, physicalOutputHeight: outH)
+            }
             do {
-                prepared = try prepareFrame(frameIndex, style: style)
+                let prepared = try prepareFrame(frameIndex, style: style)
+                let loadCheck: (reusable: Bool, update: SurfaceUpdate?) =
+                    (!regions.isEmpty && outW == gridWidth && outH == gridHeight)
+                    ? canLoad(dstTex)
+                    : (false, nil)
+                // Another display may commit this buffer even if encoding fails partway through.
+                retainResources?(self, drawable)
+                try encodePrepared(prepared, on: commandBuffer, targetTex: dstTex, style: style,
+                                   regions: loadCheck.reusable ? regions : [])
+                if let update = loadCheck.update {
+                    if let registerCompletion {
+                        registerCompletion(update)
+                    } else {
+                        commandBuffer.addCompletedHandler { if $0.status == .completed { update.complete() } }
+                    }
+                }
             } catch {
                 return false
             }
-
-            let partial = !regions.isEmpty && outW == gridWidth && outH == gridHeight
-                && canLoad(dstTex, on: commandBuffer)
-            encodePrepared(prepared, on: commandBuffer, targetTex: dstTex, style: style, regions: partial ? regions : [])
             if let onPresented {
                 drawable.addPresentedHandler { d in
                     if d.presentedTime > 0 {
@@ -538,7 +725,7 @@ final class MetalPlayer {
                 }
             }
             commandBuffer.present(drawable)
-            recordCpuEncodeTimeMs((CFAbsoluteTimeGetCurrent() - encodeStart) * 1000.0)
+            metrics.withLock { $0.cpu = (CFAbsoluteTimeGetCurrent() - encodeStart) * 1000.0 }
             return true
         }
     }
@@ -578,7 +765,7 @@ final class MetalPlayer {
             let prepared = try prepareFrame(frameIndex, style: style)
             let decodeUploadMs = (CFAbsoluteTimeGetCurrent() - t0) * 1000.0
 
-            encodePrepared(prepared, on: cmd, targetTex: targetTex, style: style, regions: regions)
+            try encodePrepared(prepared, on: cmd, targetTex: targetTex, style: style, regions: regions)
             cmd.commit()
             cmd.waitUntilCompleted()
             if let err = cmd.error {
@@ -599,7 +786,9 @@ final class MetalPlayer {
         reusableTarget: MTLTexture? = nil
     ) -> CGImage? {
         autoreleasepool {
-            updateCharsAtlasIfNeeded(physicalOutputWidth: outputWidth, physicalOutputHeight: outputHeight)
+            if style == .chars && breeze == nil {
+                updateCharsAtlasIfNeeded(physicalOutputWidth: outputWidth, physicalOutputHeight: outputHeight)
+            }
             let target: MTLTexture
             if let rt = reusableTarget, rt.width == outputWidth, rt.height == outputHeight {
                 target = rt
@@ -675,7 +864,12 @@ final class MetalPlayer {
         }
     }
 
-    private func bindCells(_ enc: MTLRenderCommandEncoder, packedBuf: MTLBuffer, cellOffset: UInt32, targetTex: MTLTexture, style: GlyphStyle) {
+    private func bindCells(_ enc: MTLRenderCommandEncoder, packedBuf: MTLBuffer, cellOffset: UInt32, targetTex: MTLTexture, style: GlyphStyle) throws {
+        if style == .chars && charsAtlas == nil {
+            charsAtlas = resources.charsAtlas(scale: scale, width: targetCharsCellW, height: targetCharsCellH)
+        }
+        let charsCellW = charsAtlas?.cellW ?? targetCharsCellW
+        let charsCellH = charsAtlas?.cellH ?? targetCharsCellH
         let outW = targetTex.width
         let outH = targetTex.height
         let cellW = Float(GlyphData.cellW * scale)
@@ -688,7 +882,7 @@ final class MetalPlayer {
 
         let drawableCellW = Float(outW) * cellW / Float(gridWidth)
         let drawableCellH = Float(outH) * cellH / Float(gridHeight)
-        let isExactAtlas = charsIsBitmap
+        let isExactAtlas = charsAtlas?.isBitmap == true
             || (abs(drawableCellW - Float(charsCellW)) < 1e-3 && abs(drawableCellH - Float(charsCellH)) < 1e-3)
 
         var u = BlitUniforms(
@@ -705,36 +899,26 @@ final class MetalPlayer {
 
         switch style {
         case .pixel:
-            enc.setRenderPipelineState(pixelPSO)
+            guard let pixelAtlas = resources.pixelAtlas else { throw PlayerError.textureFailed("pixelAtlas") }
+            enc.setRenderPipelineState(try resources.pixelPSO.get())
             enc.setFragmentBytes(&u, length: MemoryLayout<BlitUniforms>.stride, index: 0)
             enc.setFragmentBuffer(packedBuf, offset: 0, index: 2)
             enc.setFragmentTexture(pixelAtlas, index: 1)
         case .vector:
-            enc.setRenderPipelineState(vectorPSO)
+            guard let dotRadiiBuf = resources.dotRadiiBuf else { throw PlayerError.textureFailed("dotRadiiBuf") }
+            enc.setRenderPipelineState(try resources.vectorPSO.get())
             enc.setFragmentBytes(&u, length: MemoryLayout<BlitUniforms>.stride, index: 0)
             enc.setFragmentBuffer(dotRadiiBuf, offset: 0, index: 1)
             enc.setFragmentBuffer(packedBuf, offset: 0, index: 2)
         case .chars:
+            guard let charsAtlas else { throw PlayerError.textureFailed("charsAtlas") }
             let native = outW == gridWidth && outH == gridHeight
                 && charsCellW == GlyphData.cellW * scale && charsCellH == GlyphData.cellH * scale
                 && cols * charsCellW == outW && rows * charsCellH == outH
-            enc.setRenderPipelineState(native ? nativeCharsPSO : charsPSO)
+            enc.setRenderPipelineState(try (native ? resources.nativeCharsPSO : resources.charsPSO).get())
             enc.setFragmentBytes(&u, length: MemoryLayout<BlitUniforms>.stride, index: 0)
             enc.setFragmentBuffer(packedBuf, offset: 0, index: 2)
-            enc.setFragmentTexture(charsAtlas, index: 1)
+            enc.setFragmentTexture(charsAtlas.texture, index: 1)
         }
-    }
-
-    private static func makeBlitPipeline(device: MTLDevice, library: MTLLibrary, fragment: String) throws -> MTLRenderPipelineState {
-        guard let vfn = library.makeFunction(name: "fullscreenVertex"),
-              let ffn = library.makeFunction(name: fragment)
-        else {
-            throw PlayerError.pipelineFailed("missing shader fullscreenVertex/\(fragment)")
-        }
-        let desc = MTLRenderPipelineDescriptor()
-        desc.vertexFunction = vfn
-        desc.fragmentFunction = ffn
-        desc.colorAttachments[0].pixelFormat = .bgra8Unorm
-        return try device.makeRenderPipelineState(descriptor: desc)
     }
 }

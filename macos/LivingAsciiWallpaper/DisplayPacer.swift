@@ -1,4 +1,6 @@
 import Foundation
+import os
+import QuartzCore
 import CoreVideo
 import CoreGraphics
 
@@ -17,18 +19,20 @@ struct TelemetrySnapshot {
 final class DisplayPacer {
     typealias RenderHandler = (
         _ frameIndex: Int,
-        _ onPresented: @escaping (Double) -> Void,
-        _ onComplete: @escaping (_ gpuMs: Double, _ cpuEncodeMs: Double) -> Void
+        _ onPresented: ((Double) -> Void)?,
+        _ onComplete: @escaping (_ gpuMs: Double, _ cpuEncodeMs: Double, _ completedTime: Double) -> Void
     ) -> Bool
 
     let renderQueue: DispatchQueue
-    private let maxInFlight: Int
-    private let inFlightSemaphore: DispatchSemaphore
+    private var maxInFlight: Int
+    private var inFlightSemaphore: DispatchSemaphore
 
+    private let hostFrequency = CVGetHostClockFrequency()
+    private var timer: DispatchSourceTimer?
     private var displayLink: CVDisplayLink?
     private var isRunning: Bool = false
 
-    private let stateLock = NSLock()
+    private let stateLock = OSAllocatedUnfairLock()
     private var loopSeconds: Double = 12.0
     private var frameCount: Int = 720
     private var anchorSec: Double = 0
@@ -37,7 +41,7 @@ final class DisplayPacer {
     private var currentDisplayID: CGDirectDisplayID = CGMainDisplayID()
     private var renderHandler: RenderHandler?
 
-    private let telemetryLock = NSLock()
+    private let telemetryLock = OSAllocatedUnfairLock()
     private static let windowCapacity = 120
     private var frameIntervalsMs = [Double](repeating: 0, count: windowCapacity)
     private var frameIntervalWriteIdx = 0
@@ -61,6 +65,7 @@ final class DisplayPacer {
     }
 
     deinit {
+        timer?.cancel()
         if let link = displayLink {
             if isRunning {
                 CVDisplayLinkStop(link)
@@ -90,27 +95,59 @@ final class DisplayPacer {
         }
     }
 
+    func updateMaxInFlight(_ count: Int) {
+        precondition(!isRunning)
+        let limit = max(1, count)
+        if maxInFlight != limit {
+            maxInFlight = limit
+            inFlightSemaphore = DispatchSemaphore(value: limit)
+        }
+    }
+
+    private var useTimer: Bool {
+        let fps = Double(frameCount) / loopSeconds
+        guard fps <= 30.5, onPresentedSample == nil else { return false }
+        let refresh = CGDisplayCopyDisplayMode(currentDisplayID)?.refreshRate ?? 0
+        return (refresh > 0 ? refresh : 60) >= fps + 10
+    }
+
     func updateDisplay(_ displayID: CGDirectDisplayID) {
-        stateLock.lock()
-        self.currentDisplayID = displayID
-        stateLock.unlock()
-        if let link = displayLink {
+        currentDisplayID = displayID
+        if isRunning && useTimer != (timer != nil) {
+            stopAndDrain()
+            start()
+        } else if let link = displayLink {
             CVDisplayLinkSetCurrentCGDisplay(link, displayID)
         }
     }
 
     func start() {
         if isRunning { return }
+        stateLock.withLock {
+            anchorSec = 0
+            lastSubmittedFrame = -1
+        }
+        telemetryLock.withLock { lastPresentedTime = 0 }
+
+        if useTimer {
+            displayLink = nil
+            let source = DispatchSource.makeTimerSource(queue: renderQueue)
+            let interval = loopSeconds / Double(frameCount)
+            source.setEventHandler { [weak self] in
+                self?.tick(at: CACurrentMediaTime(), displayHz: nil)
+            }
+            source.schedule(deadline: .now(), repeating: interval, leeway: .milliseconds(2))
+            timer = source
+            isRunning = true
+            source.resume()
+            return
+        }
 
         if displayLink == nil {
             var linkRef: CVDisplayLink?
             let status = CVDisplayLinkCreateWithActiveCGDisplays(&linkRef)
             guard status == kCVReturnSuccess, let link = linkRef else { return }
-
-            stateLock.lock()
-            let dispID = currentDisplayID
-            stateLock.unlock()
-            CVDisplayLinkSetCurrentCGDisplay(link, dispID)
+            CVDisplayLinkSetCurrentCGDisplay(link, currentDisplayID)
 
             let userInfo = Unmanaged.passUnretained(self).toOpaque()
             CVDisplayLinkSetOutputCallback(link, { _, _, inOutputTime, _, _, userInfo -> CVReturn in
@@ -122,29 +159,16 @@ final class DisplayPacer {
             self.displayLink = link
         }
 
-        stateLock.lock()
-        anchorSec = 0
-        lastSubmittedFrame = -1
-        stateLock.unlock()
-
-        telemetryLock.lock()
-        lastPresentedTime = 0
-        telemetryLock.unlock()
-
         if let link = displayLink {
-            let startStatus = CVDisplayLinkStart(link)
-            isRunning = (startStatus == kCVReturnSuccess)
+            isRunning = CVDisplayLinkStart(link) == kCVReturnSuccess
         }
     }
 
-    // Stops CVDisplayLink (0 wakeups/sec), waits for queued render encodes, and drains all in-flight GPU buffers.
     func stopAndDrain() {
-        if let link = displayLink, isRunning {
-            CVDisplayLinkStop(link)
-            isRunning = false
-        }
-
-        // Wait for any renderQueue block dispatched before CVDisplayLinkStop completed
+        timer?.cancel()
+        timer = nil
+        if let link = displayLink, isRunning { CVDisplayLinkStop(link) }
+        isRunning = false
         renderQueue.sync {}
 
         // Acquire and release all permits so every in-flight MTLCommandBuffer has completed
@@ -214,86 +238,65 @@ final class DisplayPacer {
     }
 
     private func handleDisplayLinkTick(outputTime: CVTimeStamp) {
-        let freq = CVGetHostClockFrequency()
         let hostTime = outputTime.hostTime != 0 ? outputTime.hostTime : CVGetCurrentHostTime()
-        let outputSec = Double(hostTime) / (freq > 0 ? freq : 1_000_000_000.0)
+        let refresh = outputTime.videoRefreshPeriod > 0 && outputTime.videoTimeScale > 0
+            ? Double(outputTime.videoTimeScale) / Double(outputTime.videoRefreshPeriod) : 60
+        tick(at: Double(hostTime) / hostFrequency, displayHz: refresh)
+    }
 
+    private func tick(at time: Double, displayHz: Double?) {
         stateLock.lock()
-        if anchorSec == 0 {
-            anchorSec = outputSec
-        }
-        let elapsed = max(0.0, outputSec - anchorSec)
-        let loopSec = loopSeconds
-        let count = frameCount
-        let targetFps = Double(count) / loopSec
-        let displayHz: Double
-        if outputTime.videoRefreshPeriod > 0 && outputTime.videoTimeScale > 0 {
-            displayHz = Double(outputTime.videoTimeScale) / Double(outputTime.videoRefreshPeriod)
-        } else {
-            displayHz = 60.0
-        }
+        if anchorSec == 0 { anchorSec = time }
+        let fps = Double(frameCount) / loopSeconds
         let targetFrame: Int
-        if abs(targetFps - displayHz) < 1.5 {
-            // Lock 1:1 to hardware VSync crystal to prevent sub-Hz beat frame skips.
-            targetFrame = lastSubmittedFrame < 0 ? 0 : ((lastSubmittedFrame + 1) % count)
+        if let displayHz, abs(fps - displayHz) < 1.5 {
+            // Lock 1:1 to hardware VSync to prevent sub-Hz beat frame skips.
+            targetFrame = (lastSubmittedFrame + 1) % frameCount
         } else {
-            // Sub-rate pacing (e.g. 24/30 fps on 60Hz, or 60 fps on 120Hz ProMotion).
-            let totalSteps = Int(floor((elapsed / loopSec) * Double(count) + 0.125))
-            targetFrame = ((totalSteps % count) + count) % count
+            let elapsed = max(0, time - anchorSec)
+            // Round timer jitter to the nearest scheduled tick, including after missed deadlines.
+            let bias = displayHz == nil ? 0.5 : 0.125
+            targetFrame = Int(elapsed * fps + bias) % frameCount
         }
-        if targetFrame == lastSubmittedFrame || isEncoding {
+        guard targetFrame != lastSubmittedFrame, !isEncoding, let handler = renderHandler,
+              inFlightSemaphore.wait(timeout: .now()) == .success else {
             stateLock.unlock()
-            return
-        }
-        let handler = renderHandler
-        stateLock.unlock()
-
-        guard let handler else { return }
-
-        // Non-blocking back-pressure check: skip cleanly if GPU is saturated by foreground app
-        guard inFlightSemaphore.wait(timeout: .now()) == .success else {
-            return
-        }
-
-        stateLock.lock()
-        if isEncoding {
-            stateLock.unlock()
-            inFlightSemaphore.signal()
             return
         }
         isEncoding = true
         lastSubmittedFrame = targetFrame
         stateLock.unlock()
 
-        renderQueue.async { [weak self] in
-            guard let self else { return }
-            var submitted = false
-            defer {
-                self.stateLock.lock()
-                self.isEncoding = false
-                self.stateLock.unlock()
-                if !submitted {
-                    self.inFlightSemaphore.signal()
-                }
-            }
-            submitted = handler(
-                targetFrame,
-                { [weak self] presentedTime in
-                    self?.recordPresentedTime(presentedTime)
-                },
-                { [weak self] gpuMs, cpuEncodeMs in
-                    guard let self else { return }
-                    self.recordCompletedMetrics(gpuMs: gpuMs, cpuEncodeMs: cpuEncodeMs)
-                    self.inFlightSemaphore.signal()
-                }
-            )
+        if displayHz == nil {
+            submit(targetFrame, using: handler)
+        } else {
+            renderQueue.async { [weak self] in self?.submit(targetFrame, using: handler) }
         }
     }
 
-    private func recordPresentedTime(_ presentedTime: Double) {
-        onPresentedSample?(presentedTime)
+    private func submit(_ frame: Int, using handler: RenderHandler) {
+        let collectPresentation = onPresentedSample != nil
+        let presented: ((Double) -> Void)? = collectPresentation ? { [weak self] time in
+            guard let self else { return }
+            self.onPresentedSample?(time)
+            self.telemetryLock.withLock { self.recordFrameTime(time) }
+        } : nil
+        let submitted = handler(frame, presented) { [weak self] gpuMs, cpuEncodeMs, completedTime in
+            guard let self else { return }
+            self.onCompletedSample?(gpuMs, cpuEncodeMs)
+            self.telemetryLock.withLock {
+                if !collectPresentation {
+                    self.recordFrameTime(completedTime > 0 ? completedTime : CACurrentMediaTime())
+                }
+                self.recordCompletedMetrics(gpuMs: gpuMs, cpuEncodeMs: cpuEncodeMs)
+            }
+            self.inFlightSemaphore.signal()
+        }
+        stateLock.withLock { isEncoding = false }
+        if !submitted { inFlightSemaphore.signal() }
+    }
 
-        telemetryLock.lock()
+    private func recordFrameTime(_ presentedTime: Double) {
         if lastPresentedTime > 0 && presentedTime > lastPresentedTime {
             let dtMs = (presentedTime - lastPresentedTime) * 1000.0
             if dtMs > 0.5 && dtMs < 500.0 {
@@ -305,13 +308,9 @@ final class DisplayPacer {
             }
         }
         lastPresentedTime = presentedTime
-        telemetryLock.unlock()
     }
 
     private func recordCompletedMetrics(gpuMs: Double, cpuEncodeMs: Double) {
-        onCompletedSample?(gpuMs, cpuEncodeMs)
-
-        telemetryLock.lock()
         if gpuMs > 0 {
             gpuTimesMs[gpuWriteIdx] = gpuMs
             gpuWriteIdx = (gpuWriteIdx + 1) % Self.windowCapacity
@@ -326,7 +325,6 @@ final class DisplayPacer {
                 cpuCount += 1
             }
         }
-        telemetryLock.unlock()
     }
 
     static func percentile(_ values: [Double], _ q: Double) -> Double {

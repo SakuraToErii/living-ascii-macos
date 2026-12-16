@@ -37,7 +37,7 @@ SWIFT_FILES=(
 )
 
 SDK_PATH="$(xcrun --sdk macosx --show-sdk-path)"
-swiftc -O \
+swiftc -O -whole-module-optimization \
   -swift-version 5 \
   -target arm64-apple-macos13.0 \
   -sdk "${SDK_PATH}" \

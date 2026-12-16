@@ -1,6 +1,7 @@
 import Foundation
 import AppKit
 import Metal
+import QuartzCore
 
 enum MetalBootstrap {
     static func loadLibrary(device: MTLDevice) throws -> MTLLibrary {
@@ -41,6 +42,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     private var device: MTLDevice!
     private var library: MTLLibrary!
     private var sharedCommandQueue: MTLCommandQueue!
+    private var sharedResources: MetalSharedResources!
 
     private var statusItem: NSStatusItem!
     private let menu = NSMenu()
@@ -78,7 +80,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     // Run steady-state VSync encodes on Apple Silicon Efficiency Cores (.utility):
     // with zero-copy GPU RAM playback, CPU work is ~0.02 ms/frame, avoiding P-core energy wakeups.
     private let renderQueue = DispatchQueue(label: "com.livingascii.render", qos: .utility)
-    private lazy var displayPacer = DisplayPacer(renderQueue: renderQueue, maxInFlight: 3)
+    private var drawableCount: Int { fps <= 30 ? 2 : 3 }
+    private lazy var displayPacer = DisplayPacer(renderQueue: renderQueue, maxInFlight: drawableCount)
     private var renderControllers: [WallpaperWindowController] = []
     private var renderStyle: GlyphStyle = .chars
     private var renderCoveredDisplayIDs: Set<CGDirectDisplayID> = []
@@ -116,6 +119,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         self.sharedCommandQueue = queue
         do {
             self.library = try MetalBootstrap.loadLibrary(device: dev)
+            self.sharedResources = MetalSharedResources(device: dev, library: library)
         } catch {
             showFatalAlert("加载 Metal 着色器失败：\(error.localizedDescription)")
             NSApp.terminate(nil)
@@ -125,6 +129,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         loadPreferences()
         buildStatusMenu()
 
+        occlusionMonitor.isPausedByUser = userPaused
         occlusionMonitor.autoPauseCovered = autoPauseCovered
         occlusionMonitor.pauseInLowPowerMode = pauseLowPower
         occlusionMonitor.onPauseReasonsChanged = { [weak self] reasons in
@@ -478,6 +483,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
 
     @objc private func toggleUserPause() {
         userPaused.toggle()
+        occlusionMonitor.isPausedByUser = userPaused
         syncPlaybackTimer()
         updateMenuState()
     }
@@ -560,7 +566,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         windowControllers = zip(screens, configs).map { screen, config in
             let display = WallpaperWindowController.displayID(for: screen)
             guard let controller = remaining.removeValue(forKey: display) else {
-                return WallpaperWindowController(screen: screen, device: device, baseConfig: config)
+                return WallpaperWindowController(screen: screen, device: device, baseConfig: config,
+                                                 maximumDrawableCount: drawableCount)
             }
             if sameGeometry {
                 controller.config = config
@@ -597,6 +604,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                 let loops = try WallpaperLoop.prepare(
                     configs: configs, fallbackPaths: fallbackPaths, style: requestedStyle, zeroDiskMode: memoryOnly,
                     reusing: previous, device: device, library: library,
+                    commandQueue: self.sharedCommandQueue, sharedResources: self.sharedResources,
                     progress: { fraction in
                         let pct = Int((fraction * 100).rounded())
                         DispatchQueue.main.async {
@@ -639,7 +647,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                     device: device, library: library, frameSource: loop.frameSource, breeze: loop.breeze,
                     gridWidth: config.gridWidth, gridHeight: config.gridHeight, scale: config.scale,
                     physicalOutputWidth: controller.physicalWidth, physicalOutputHeight: controller.physicalHeight,
-                    commandQueue: sharedCommandQueue
+                    commandQueue: sharedCommandQueue, sharedResources: sharedResources
                 )
                 replacements.append((controller, player))
             }
@@ -648,7 +656,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             let activeStyle = style
             let coveredDisplays = occlusionMonitor.coveredDisplayIDs
             let resetClock = activeLoops.values.first?.config.frameCount != first.frameCount
-            if resetClock { stopPacerAndDrain() }
+            if resetClock {
+                stopPacerAndDrain()
+                displayPacer.updateMaxInFlight(drawableCount)
+                for controller in controllers { controller.updateMaximumDrawableCount(drawableCount) }
+            }
             // A player switch must be atomic with respect to the shared render queue.
             renderQueue.sync {
                 for (controller, player) in replacements { controller.player = player }
@@ -715,42 +727,41 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
 
     private func encodeVisibleDisplaysOnRenderQueue(
         frameIndex: Int,
-        onPresented: @escaping (Double) -> Void,
-        onComplete: @escaping (_ gpuMs: Double, _ cpuEncodeMs: Double) -> Void
+        onPresented: ((Double) -> Void)?,
+        onComplete: @escaping (_ gpuMs: Double, _ cpuEncodeMs: Double, _ completedTime: Double) -> Void
     ) -> Bool {
         renderCurrentFrame = frameIndex
         let activeStyle = renderStyle
         let controllers = renderControllers
-        guard !controllers.isEmpty else { return false }
-
-        let visibleControllers = controllers.filter { !renderCoveredDisplayIDs.contains($0.screenID) }
-        guard !visibleControllers.isEmpty else { return false }
-
-        guard let cmd = sharedCommandQueue.makeCommandBuffer() else { return false }
+        guard controllers.contains(where: { !renderCoveredDisplayIDs.contains($0.screenID) }),
+              let cmd = sharedCommandQueue.makeCommandBufferWithUnretainedReferences()
+                  ?? sharedCommandQueue.makeCommandBuffer() else { return false }
         var encodedAny = false
-        var attachedPresented = false
+        var retainedResources: [(MetalPlayer, CAMetalDrawable)] = []
+        retainedResources.reserveCapacity(controllers.count)
+        var updates: [MetalPlayer.SurfaceUpdate] = []
         var totalCpuEncodeMs: Double = 0
 
         // Draw through a drag before AppKit reports the newly exposed windows.
         let dragging = !renderRegions.isEmpty && CGEventSource.buttonState(.combinedSessionState, button: .left)
-        for wc in visibleControllers {
-            let handler: ((Double) -> Void)? = attachedPresented ? nil : onPresented
+        for wc in controllers where !renderCoveredDisplayIDs.contains(wc.screenID) {
             let regions = dragging ? [] : renderRegions[wc.screenID] ?? []
             if wc.encodeDraw(frameIndex: frameIndex, style: activeStyle, on: cmd,
-                             regions: regions, onPresented: handler) {
+                             regions: regions, registerCompletion: { updates.append($0) },
+                             retainResources: { retainedResources.append(($0, $1)) },
+                             onPresented: encodedAny ? nil : onPresented) {
                 encodedAny = true
                 totalCpuEncodeMs += wc.player?.lastCpuEncodeTimeMs ?? 0
-                if !attachedPresented {
-                    attachedPresented = true
-                }
             }
         }
 
         guard encodedAny else { return false }
         let cpuEncodeMs = totalCpuEncodeMs
-        cmd.addCompletedHandler { cb in
+        cmd.addCompletedHandler { [updates, retainedResources] cb in
+            defer { withExtendedLifetime(retainedResources) {} }
+            if cb.status == .completed { for update in updates { update.complete() } }
             let gpuMs = (cb.gpuEndTime > cb.gpuStartTime) ? (cb.gpuEndTime - cb.gpuStartTime) * 1000.0 : 0.0
-            onComplete(gpuMs, cpuEncodeMs)
+            onComplete(gpuMs, cpuEncodeMs, cb.gpuEndTime)
         }
         cmd.commit()
         return true

@@ -22,7 +22,7 @@ final class MetalWallpaperView: NSView {
         metalLayer.pixelFormat = .bgra8Unorm
         metalLayer.framebufferOnly = true
         metalLayer.isOpaque = true
-        metalLayer.maximumDrawableCount = max(2, min(3, maximumDrawableCount))
+        updateMaximumDrawableCount(maximumDrawableCount)
         metalLayer.displaySyncEnabled = true
         metalLayer.presentsWithTransaction = false
         metalLayer.contentsScale = backingScale
@@ -38,6 +38,11 @@ final class MetalWallpaperView: NSView {
 
     override func makeBackingLayer() -> CALayer {
         return metalLayer
+    }
+
+    func updateMaximumDrawableCount(_ count: Int) {
+        let limit = max(2, min(3, count))
+        if metalLayer.maximumDrawableCount != limit { metalLayer.maximumDrawableCount = limit }
     }
 
     func updateGeometry(frame: NSRect, backingScale: CGFloat, drawableWidth: Int, drawableHeight: Int) {
@@ -104,6 +109,10 @@ final class WallpaperWindowController {
         self.metalView = view
     }
 
+    func updateMaximumDrawableCount(_ count: Int) {
+        metalView.updateMaximumDrawableCount(count)
+    }
+
     func updateScreen(_ screen: NSScreen, baseConfig: RenderConfig) {
         let backingScale = screen.backingScaleFactor
         let cfg = Self.makeScreenConfig(screen: screen, base: baseConfig)
@@ -130,6 +139,8 @@ final class WallpaperWindowController {
         style: GlyphStyle,
         on commandBuffer: MTLCommandBuffer,
         regions: [MTLScissorRect] = [],
+        registerCompletion: ((MetalPlayer.SurfaceUpdate) -> Void)? = nil,
+        retainResources: ((MetalPlayer, CAMetalDrawable) -> Void)? = nil,
         onPresented: ((Double) -> Void)? = nil
     ) -> Bool {
         guard let player else { return false }
@@ -139,6 +150,8 @@ final class WallpaperWindowController {
             to: metalView.metalLayer,
             on: commandBuffer,
             regions: regions,
+            registerCompletion: registerCompletion,
+            retainResources: retainResources,
             onPresented: onPresented
         )
     }

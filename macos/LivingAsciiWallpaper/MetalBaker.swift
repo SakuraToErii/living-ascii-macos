@@ -207,7 +207,13 @@ final class MetalBaker {
     private let device: MTLDevice
     private let library: MTLLibrary
 
-    init(device: MTLDevice, library: MTLLibrary) {
+    private let commandQueue: MTLCommandQueue?
+    private let resources: MetalSharedResources
+
+    init(device: MTLDevice, library: MTLLibrary, commandQueue: MTLCommandQueue? = nil,
+         sharedResources: MetalSharedResources? = nil) {
+        resources = sharedResources ?? MetalSharedResources(device: device, library: library)
+        self.commandQueue = commandQueue ?? device.makeCommandQueue()
         self.device = device
         self.library = library
     }
@@ -289,7 +295,7 @@ final class MetalBaker {
     ) throws -> BakeResult {
         let startTime = CFAbsoluteTimeGetCurrent()
         return try autoreleasepool {
-            guard let queue = device.makeCommandQueue() else {
+            guard let queue = commandQueue else {
                 throw BakerError.metalInitFailed("makeCommandQueue failed")
             }
 
@@ -1070,8 +1076,8 @@ final class MetalBaker {
         return image.cropping(to: rect) ?? image
     }
 
-    private func renderCGImageToRGBA8(_ image: CGImage, width: Int, height: Int) throws -> MmapBuffer<UInt8> {
-        guard let buf = MmapBuffer<UInt8>(count: width * height * 4) else {
+    private func renderCGImageToRGBA8(_ image: CGImage, width: Int, height: Int, rowBytes: Int) throws -> MmapBuffer<UInt8> {
+        guard let buf = MmapBuffer<UInt8>(count: rowBytes * height) else {
             throw BakerError.imageLoadFailed("MmapBuffer allocation failed")
         }
         let colorSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
@@ -1081,7 +1087,7 @@ final class MetalBaker {
             width: width,
             height: height,
             bitsPerComponent: 8,
-            bytesPerRow: width * 4,
+            bytesPerRow: rowBytes,
             space: colorSpace,
             bitmapInfo: bitmapInfo
         ) else {
@@ -1093,20 +1099,13 @@ final class MetalBaker {
     }
 
     private func makePhotoTexture(from image: CGImage, width: Int, height: Int, queue: MTLCommandQueue) throws -> MTLTexture {
-        let bytes = try renderCGImageToRGBA8(image, width: width, height: height)
-
-        let stagingDesc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba8Unorm, width: width, height: height, mipmapped: false)
-        stagingDesc.storageMode = .shared
-        stagingDesc.usage = [.shaderRead]
-        guard let staging = device.makeTexture(descriptor: stagingDesc) else {
-            throw BakerError.metalInitFailed("photo staging texture")
+        let alignment = max(16, device.minimumLinearTextureAlignment(for: .rgba8Unorm))
+        let rowBytes = (width * 4 + alignment - 1) / alignment * alignment
+        let bytes = try renderCGImageToRGBA8(image, width: width, height: height, rowBytes: rowBytes)
+        guard let staging = device.makeBuffer(bytesNoCopy: bytes.baseAddress, length: bytes.byteLength,
+                                              options: .storageModeShared, deallocator: nil) else {
+            throw BakerError.metalInitFailed("photo staging buffer")
         }
-        staging.replace(
-            region: MTLRegionMake2D(0, 0, width, height),
-            mipmapLevel: 0,
-            withBytes: bytes.baseAddress,
-            bytesPerRow: width * 4
-        )
 
         let dstDesc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba8Unorm, width: width, height: height, mipmapped: true)
         dstDesc.storageMode = .private
@@ -1119,8 +1118,7 @@ final class MetalBaker {
             throw BakerError.commandBufferFailed("photo upload")
         }
         blit.copy(
-            from: staging, sourceSlice: 0, sourceLevel: 0,
-            sourceOrigin: MTLOrigin(x: 0, y: 0, z: 0),
+            from: staging, sourceOffset: 0, sourceBytesPerRow: rowBytes, sourceBytesPerImage: rowBytes * height,
             sourceSize: MTLSize(width: width, height: height, depth: 1),
             to: dst, destinationSlice: 0, destinationLevel: 0,
             destinationOrigin: MTLOrigin(x: 0, y: 0, z: 0)
@@ -1128,8 +1126,7 @@ final class MetalBaker {
         blit.generateMipmaps(for: dst)
         blit.endEncoding()
         cmd.commit()
-        cmd.waitUntilCompleted()
-        purge(staging)
+        withExtendedLifetime(bytes) { cmd.waitUntilCompleted() }
         if let err = cmd.error { throw BakerError.commandBufferFailed(err.localizedDescription) }
         return dst
     }
@@ -1139,7 +1136,7 @@ final class MetalBaker {
     private func deriveMaps(from image: CGImage, queue: MTLCommandQueue) throws -> DerivedMaps {
         let w = Self.mapWidth
         let h = max(2, Int((Double(Self.mapWidth) * Double(image.height) / Double(image.width)).rounded()))
-        let srcBytes = try renderCGImageToRGBA8(image, width: w, height: h)
+        let srcBytes = try renderCGImageToRGBA8(image, width: w, height: h, rowBytes: w * 4)
 
         // Compute linear image tint directly from small 640 x h buffer
         var tintAcc = SIMD3<Double>(0, 0, 0)
@@ -1707,16 +1704,16 @@ final class MetalBaker {
 
 extension MetalBaker {
     func bakeBreezeCharacters(image: CGImage, config: RenderConfig) throws -> BreezeLayers {
-        guard let queue = device.makeCommandQueue(),
-              let atlas = GlyphData.buildBreezeAtlas(device: device, scale: config.scale) else {
+        guard let queue = commandQueue,
+              let atlas = resources.breezeAtlas(scale: config.scale) else {
             throw BakerError.metalInitFailed("Breeze character atlas or queue")
         }
         let width = config.gridWidth
         let height = config.gridHeight
         let aspect = Double(width) / Double(height)
-        let cropped = try cropImage(image, targetAspect: aspect)
-        let maps = try deriveMaps(from: cropped, queue: queue)
-        let photo = try makePhotoTexture(from: cropped, width: width, height: height, queue: queue)
+        let cropped = try autoreleasepool { try cropImage(image, targetAspect: aspect) }
+        let maps = try autoreleasepool { try deriveMaps(from: cropped, queue: queue) }
+        let photo = try autoreleasepool { try makePhotoTexture(from: cropped, width: width, height: height, queue: queue) }
         // Keep the 5x7 bitmap style strictly two-tone within each cell.
         let includeDetail = config.scale > 1
         let detail = try makePrivateTex(width: includeDetail ? width / 2 : 1, height: includeDetail ? height / 2 : 1,
@@ -1726,29 +1723,21 @@ extension MetalBaker {
         let collect = try makeComputePipeline("collectBreezeGlyphsKernel")
         let packed = try makePrivateTex(width: config.cols * 2, height: config.rows, format: .rgba8Unorm,
                                         usage: [.shaderWrite, .shaderRead])
-        let pipeline = try makeRenderPipeline(vertex: "fullscreenVertex", fragment: "blitBreezeFragment",
-                                              colorFormat: .bgra8Unorm, depthFormat: .invalid, sampleCount: 1)
-        // Interpolate colour independently. Each playback frame owns a byte per glyph.
-        let colourSamples = max(2, Int(config.loopSeconds.rounded())) * 6
-        let motionDescriptor = MTLTextureDescriptor()
-        motionDescriptor.textureType = .type3D
-        motionDescriptor.pixelFormat = .rg8Snorm
-        motionDescriptor.width = includeDetail ? (config.cols + 1) / 2 : 1
-        motionDescriptor.height = includeDetail ? (config.rows + 1) / 2 : 1
-        motionDescriptor.depth = includeDetail ? colourSamples : 1
-        motionDescriptor.storageMode = .private
-        motionDescriptor.usage = [.shaderRead, .shaderWrite]
-        guard let motion = device.makeTexture(descriptor: motionDescriptor) else {
-            throw BakerError.metalInitFailed("Breeze motion")
-        }
+        defer { purge(maps.texture, photo, packed) }
+        let colourSamples = max(12, Int((config.loopSeconds * 6).rounded()))
+        let motionWidth = (config.cols + 1) / 2
+        let motionHeight = (config.rows + 1) / 2
+        let motionRowBytes = (motionWidth * 2 + 15) / 16 * 16
+        let motionBytes = includeDetail ? motionRowBytes * motionHeight * colourSamples : 16
         let cellCount = config.cols * config.rows
-        let colourBytes = cellCount * colourSamples * MemoryLayout<SIMD2<UInt32>>.stride
+        let colourBytes = cellCount * colourSamples * MemoryLayout<UInt32>.stride
+        let batchFrames = min(config.frameCount, 32)
         guard let cells = device.makeBuffer(length: colourBytes, options: .storageModePrivate),
-              let glyphIndices = device.makeBuffer(length: cellCount * config.frameCount, options: .storageModePrivate),
-              let command = queue.makeCommandBuffer(),
-              let encoder = command.makeComputeCommandEncoder() else {
-            throw BakerError.metalInitFailed("Breeze cell buffer or encoder")
+              let motion = device.makeBuffer(length: motionBytes, options: .storageModePrivate),
+              let staging = device.makeBuffer(length: cellCount * batchFrames, options: .storageModeShared) else {
+            throw BakerError.metalInitFailed("Breeze buffers")
         }
+        defer { purge(staging) }
 
         let wind = config.windDegrees.map { Double($0) * .pi / 180 } ?? maps.dominant
         var settings = EffectReduceUniforms(
@@ -1758,46 +1747,64 @@ extension MetalBaker {
             scale: Float(config.scale), t: 0, windRad: Float(wind), lightRad: 0,
             aspect: Float(aspect), amp: config.amp, sat: 0.97, glyphBoost: 1.82, highlightBoost: 1.3, lift: 1
         )
-        if includeDetail {
-            let detailPipeline = try makeComputePipeline("breezeDetailKernel")
-            encoder.setComputePipelineState(detailPipeline)
-            encoder.setTexture(photo, index: 0)
-            encoder.setTexture(detail, index: 1)
-            encoder.setBytes(&settings, length: MemoryLayout<EffectReduceUniforms>.stride, index: 1)
-            dispatch2D(encoder, pso: detailPipeline, width: detail.width, height: detail.height)
-        }
-
-        encoder.setComputePipelineState(colours)
-        encoder.setTexture(photo, index: 0)
-        encoder.setTexture(maps.texture, index: 1)
-        encoder.setTexture(motion, index: 2)
-        encoder.setBuffer(cells, offset: 0, index: 0)
-        encoder.setBytes(&settings, length: MemoryLayout<EffectReduceUniforms>.stride, index: 1)
-        encoder.dispatchThreads(MTLSize(width: config.cols, height: config.rows, depth: colourSamples),
-                                threadsPerThreadgroup: MTLSize(width: 8, height: 8, depth: 1))
-
         let covers = GlyphData.covers
-        for frame in 0..<config.frameCount {
-            settings.t = Float(frame) / Float(config.frameCount)
-            encoder.setComputePipelineState(reduce)
-            encoder.setTexture(photo, index: 0)
-            encoder.setTexture(packed, index: 2)
-            encoder.setBytes(&settings, length: MemoryLayout<EffectReduceUniforms>.stride, index: 0)
-            covers.withUnsafeBytes { encoder.setBytes($0.baseAddress!, length: $0.count, index: 1) }
-            dispatch2D(encoder, pso: reduce, width: config.cols, height: config.rows)
+        var glyphs = BreezeGlyphStream.Builder(cellCount: cellCount)
+        for first in stride(from: 0, to: config.frameCount, by: batchFrames) {
+            let end = min(first + batchFrames, config.frameCount)
+            try autoreleasepool {
+                guard let command = queue.makeCommandBuffer(), let encoder = command.makeComputeCommandEncoder() else {
+                    throw BakerError.metalInitFailed("Breeze encoder")
+                }
+                if first == 0 && includeDetail {
+                    let detailPipeline = try makeComputePipeline("breezeDetailKernel")
+                    encoder.setComputePipelineState(detailPipeline)
+                    encoder.setTexture(photo, index: 0)
+                    encoder.setTexture(detail, index: 1)
+                    encoder.setBytes(&settings, length: MemoryLayout<EffectReduceUniforms>.stride, index: 1)
+                    dispatch2D(encoder, pso: detailPipeline, width: detail.width, height: detail.height)
+                }
+                encoder.setTexture(maps.texture, index: 1)
+                if first == 0 {
+                    encoder.setComputePipelineState(colours)
+                    encoder.setTexture(photo, index: 0)
+                    var rowBytes = UInt32(motionRowBytes)
+                    encoder.setBuffer(motion, offset: 0, index: 2)
+                    encoder.setBytes(&rowBytes, length: MemoryLayout<UInt32>.stride, index: 3)
+                    encoder.setBuffer(cells, offset: 0, index: 0)
+                    encoder.setBytes(&settings, length: MemoryLayout<EffectReduceUniforms>.stride, index: 1)
+                    encoder.dispatchThreads(MTLSize(width: config.cols, height: config.rows, depth: colourSamples),
+                                            threadsPerThreadgroup: MTLSize(width: 8, height: 8, depth: 1))
+                }
+                for frame in first..<end {
+                    settings.t = Float(frame) / Float(config.frameCount)
+                    encoder.setComputePipelineState(reduce)
+                    encoder.setTexture(photo, index: 0)
+                    encoder.setTexture(packed, index: 2)
+                    encoder.setBytes(&settings, length: MemoryLayout<EffectReduceUniforms>.stride, index: 0)
+                    covers.withUnsafeBytes { encoder.setBytes($0.baseAddress!, length: $0.count, index: 1) }
+                    dispatch2D(encoder, pso: reduce, width: config.cols, height: config.rows)
 
-            var frameOffset = UInt32(frame * cellCount)
-            encoder.setComputePipelineState(collect)
-            encoder.setTexture(packed, index: 0)
-            encoder.setBuffer(glyphIndices, offset: 0, index: 0)
-            encoder.setBytes(&frameOffset, length: MemoryLayout<UInt32>.stride, index: 1)
-            dispatch2D(encoder, pso: collect, width: config.cols, height: config.rows)
+                    var frameOffset = UInt32((frame - first) * cellCount)
+                    encoder.setComputePipelineState(collect)
+                    encoder.setTexture(packed, index: 0)
+                    encoder.setBuffer(staging, offset: 0, index: 0)
+                    encoder.setBytes(&frameOffset, length: MemoryLayout<UInt32>.stride, index: 1)
+                    dispatch2D(encoder, pso: collect, width: config.cols, height: config.rows)
+                }
+                encoder.endEncoding()
+                command.commit()
+                command.waitUntilCompleted()
+                if let error = command.error { throw BakerError.commandBufferFailed(error.localizedDescription) }
+            }
+            let bytes = staging.contents().assumingMemoryBound(to: UInt8.self)
+            for i in 0..<(end - first) {
+                glyphs.append(UnsafeBufferPointer(start: bytes + i * cellCount, count: cellCount))
+            }
         }
-        encoder.endEncoding()
-        command.commit()
-        command.waitUntilCompleted()
-        if let error = command.error { throw BakerError.commandBufferFailed(error.localizedDescription) }
-        return BreezeLayers(atlas: atlas, detail: detail, motion: motion, cells: cells, glyphIndices: glyphIndices,
-                            colourSamples: colourSamples, frameCount: config.frameCount, pipeline: pipeline)
+        let unpack = BreezeUnpackUniforms(cellStepUv: settings.cell * settings.invRes,
+                                          glyphBoost: settings.glyphBoost, highlightBoost: settings.highlightBoost)
+        return BreezeLayers(atlas: atlas, detail: detail, motionBuffer: motion, motionRowBytes: motionRowBytes,
+                            cells: cells, unpack: unpack, glyphs: try glyphs.finish(),
+                            colourSamples: colourSamples, frameCount: config.frameCount)
     }
 }

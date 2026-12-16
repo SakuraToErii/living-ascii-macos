@@ -579,8 +579,8 @@ private final class ForegroundBenchApp {
     }
 
     private func renderOneFrame(
-        onPresented: @escaping (Double) -> Void,
-        onComplete: @escaping (Double, Double) -> Void
+        onPresented: ((Double) -> Void)?,
+        onComplete: @escaping (Double, Double, Double) -> Void
     ) -> Bool {
         autoreleasepool {
             guard let drawable = view.metalLayer.nextDrawable() else { return false }
@@ -597,16 +597,16 @@ private final class ForegroundBenchApp {
             enc.setFragmentBytes(&phase, length: MemoryLayout<Float>.stride, index: 0)
             enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
             enc.endEncoding()
-            drawable.addPresentedHandler { d in
-                if d.presentedTime > 0 {
-                    onPresented(d.presentedTime)
+            if let onPresented {
+                drawable.addPresentedHandler { d in
+                    if d.presentedTime > 0 { onPresented(d.presentedTime) }
                 }
             }
             cmd.present(drawable)
             let cpuMs = (CFAbsoluteTimeGetCurrent() - t0) * 1000.0
             cmd.addCompletedHandler { cb in
                 let gpuMs = (cb.gpuEndTime > cb.gpuStartTime) ? (cb.gpuEndTime - cb.gpuStartTime) * 1000.0 : 0.0
-                onComplete(gpuMs, cpuMs)
+                onComplete(gpuMs, cpuMs, cb.gpuEndTime)
             }
             cmd.commit()
             return true
@@ -786,7 +786,7 @@ private final class Bench60Runner: NSObject, NSApplicationDelegate {
             let cpuMs = wc.player?.lastCpuEncodeTimeMs ?? 0
             cmd.addCompletedHandler { cb in
                 let gpuMs = (cb.gpuEndTime > cb.gpuStartTime) ? (cb.gpuEndTime - cb.gpuStartTime) * 1000.0 : 0.0
-                onComplete(gpuMs, cpuMs)
+                onComplete(gpuMs, cpuMs, cb.gpuEndTime)
             }
             cmd.commit()
             return true

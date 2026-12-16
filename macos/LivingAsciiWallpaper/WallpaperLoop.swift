@@ -32,6 +32,7 @@ final class WallpaperLoop {
     static func prepare(
         configs: [RenderConfig], fallbackPaths: [String], style: GlyphStyle, zeroDiskMode: Bool,
         reusing previous: [WallpaperLoop], device: MTLDevice, library: MTLLibrary,
+        commandQueue: MTLCommandQueue? = nil, sharedResources: MetalSharedResources? = nil,
         progress: @escaping (Double) -> Void, shouldCancel: @escaping () -> Bool
     ) throws -> [RenderConfig: WallpaperLoop] {
         let unique = Set(configs)
@@ -48,8 +49,12 @@ final class WallpaperLoop {
         for loop in previous { available[loop.config] = loop }
         var result: [RenderConfig: WallpaperLoop] = [:]
         var images: [String: CGImage] = [:]
+        defer {
+            images.removeAll()
+            malloc_zone_pressure_relief(nil, 0)
+        }
         var unreadable = Set<String>()
-        let baker = MetalBaker(device: device, library: library)
+        let baker = MetalBaker(device: device, library: library, commandQueue: commandQueue, sharedResources: sharedResources)
         for requested in configs where result[requested] == nil {
             if shouldCancel() { throw BakerError.cancelled }
             let storage: Storage = requested.effect == .breeze && style == .chars
@@ -106,7 +111,6 @@ final class WallpaperLoop {
                 }
                 available[config] = loop
                 result[requested] = loop
-                if storage != .characters { malloc_zone_pressure_relief(nil, 0) }
                 break
             }
             guard result[requested] != nil else { throw BakerError.imageLoadFailed(requested.imagePath) }

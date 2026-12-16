@@ -958,8 +958,9 @@ kernel void breezeDetailKernel(
 kernel void breezeColoursKernel(
     texture2d<float, access::sample> photo [[texture(0)]],
     texture2d<float, access::sample> structure [[texture(1)]],
-    texture3d<float, access::write> motion [[texture(2)]],
-    device uint2* cells [[buffer(0)]],
+    device uint* packedColours [[buffer(0)]],
+    device char2* motion [[buffer(2)]],
+    constant uint& motionRowBytes [[buffer(3)]],
     constant EffectReduceUniforms& settings [[buffer(1)]],
     uint3 sampleIndex [[thread_position_in_grid]],
     uint3 sampleCount [[threads_per_grid]]
@@ -973,7 +974,9 @@ kernel void breezeColoursKernel(
     // One motion vector per 2x2 cells. Interpolating across the grid keeps diagonal lines connected.
     if (settings.scale > 1.0f && ((sampleIndex.x | sampleIndex.y) & 1u) == 0u) {
         float2 displacement = breeze.dispUv / (settings.invRes * motionRangePixels);
-        motion.write(float4(displacement, 0.0f, 0.0f), uint3(sampleIndex.xy / 2u, sampleIndex.z));
+        uint row = sampleIndex.z * ((settings.rows + 1u) / 2u) + sampleIndex.y / 2u;
+        motion[row * (motionRowBytes / 2u) + sampleIndex.x / 2u] =
+            char2(rint(clamp(displacement, -1.0f, 1.0f) * 127.0f));
     }
     float2 source = centre - breeze.dispUv;
 
@@ -991,6 +994,29 @@ kernel void breezeColoursKernel(
     float3 colour = mix(sum / 35.0f, peak, 0.08f);
     colour *= mix(float3(0.94f, 0.96f, 0.985f), float3(1.095f, 1.075f, 1.01f), breeze.crestSheen);
     colour = saturate(mix(float3(luma709(colour)), colour, 1.12f) * 1.035f);
+    uint address = (sampleIndex.z * settings.rows + sampleIndex.y) * settings.cols + sampleIndex.x;
+    uint3 rgb = uint3(rint(colour * 1023.0f));
+    packedColours[address] = rgb.r | (rgb.g << 10u) | (rgb.b << 20u);
+}
+
+struct BreezeUnpackUniforms {
+    float2 cellStepUv;
+    float glyphBoost;
+    float highlightBoost;
+};
+
+kernel void unpackBreezeCellsKernel(
+    device const uint* packedColours [[buffer(0)]],
+    device uint2* cells [[buffer(1)]],
+    constant BreezeUnpackUniforms& settings [[buffer(2)]],
+    constant uint2& offsets [[buffer(3)]],
+    uint2 gid [[thread_position_in_grid]],
+    uint2 grid [[threads_per_grid]]
+) {
+    uint index = gid.y * grid.x + gid.x;
+    uint packed = packedColours[offsets.x + index];
+    float3 colour = float3(uint3(packed, packed >> 10u, packed >> 20u) & 1023u) / 1023.0f;
+    float2 centre = (float2(gid) + 0.5f) * settings.cellStepUv;
     float luma = luma709(colour);
     float2 radius = (centre - 0.5f) * float2(1.15f, 0.85f);
     float vignette = 1.0f - 0.22f * pow(saturate(dot(radius, radius) * 2.4f), 1.6f);
@@ -999,12 +1025,11 @@ kernel void breezeColoursKernel(
     float3 ink = colour * min(boost, 1.0f / max(max(colour.r, colour.g), max(colour.b, 1e-4f)));
     float shoulder = smoothstep(0.75f, 1.0f, max(ink.r, max(ink.g, ink.b)));
     ink = mix(ink, luma709(ink) * float3(1.04f, 1.0f, 0.82f), 0.35f * shoulder);
-    uint address = (sampleIndex.z * settings.rows + sampleIndex.y) * settings.cols + sampleIndex.x;
     ink = saturate(ink * vignette);
     mean *= vignette;
     ensureTextContrast(ink, mean);
-    cells[address] = uint2(pack_float_to_unorm4x8(float4(ink, 0.0f)),
-                           pack_float_to_unorm4x8(float4(mean, 0.0f)));
+    cells[offsets.y + index] = uint2(pack_float_to_unorm4x8(float4(ink, 0.0f)),
+                                     pack_float_to_unorm4x8(float4(mean, 0.0f)));
 }
 
 // Resolve blank cells during baking so playback still reads a single glyph.

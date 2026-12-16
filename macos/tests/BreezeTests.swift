@@ -112,6 +112,7 @@ struct BreezeTests {
             precondition(maximumMeanChange < 2)
         }
         try verifyGlyphCadence(device: device, library: library, baker: baker)
+        try verifyCompactPlayback(device: device, library: library, baker: baker)
         try verifyFineLines(device: device, library: library, baker: baker)
         try verifyTextCoverage(device: device, library: library, baker: baker)
     }
@@ -142,14 +143,7 @@ struct BreezeTests {
             target.getBytes(&pixels, bytesPerRow: width * 4, from: MTLRegionMake2D(0, 0, width, height), mipmapLevel: 0)
             var changed = 0
             for cell in lastGlyph.indices {
-                var glyph = packed[cell * 8 + 3]
-                if glyph == 0 {
-                    switch packed[cell * 8 + 7] {
-                    case 0...31, 224...255: glyph = 3
-                    case 96...159: glyph = 2
-                    default: glyph = 1
-                    }
-                }
+                let glyph = resolvedGlyph(in: packed, cell: cell)
                 let mask = masks[Int(glyph)]
                 let origin = cell / config.cols * config.cellH * width + cell % config.cols * config.cellW
                 var ink: UInt32?
@@ -171,6 +165,70 @@ struct BreezeTests {
             precondition(changed > 0)
         }
         print("Matched all nonblank glyphs and their cadence on", config.frameCount, "consecutive frames")
+    }
+
+    private static func resolvedGlyph(in packed: MmapBuffer<UInt8>, cell: Int) -> UInt8 {
+        let glyph = packed[cell * 8 + 3]
+        if glyph != 0 { return glyph }
+        switch packed[cell * 8 + 7] {
+        case 0...31, 224...255: return 3
+        case 96...159: return 2
+        default: return 1
+        }
+    }
+
+    static func verifyCompactPlayback(device: MTLDevice, library: MTLLibrary, baker: MetalBaker) throws {
+        let path = CommandLine.arguments[2]
+        let image = MetalBaker.loadCGImage(at: path)!
+        var config = RenderConfig(imagePath: path, gridWidth: 960, gridHeight: 588,
+                                  scale: 2, fps: 24, effect: .breeze)
+        let low = try baker.bakeBreezeCharacters(image: image, config: config).allocatedBytes
+        config.fps = 60
+        let high = try baker.bakeBreezeCharacters(image: image, config: config).allocatedBytes
+        let rawGlyphs = UInt64(config.cols * config.rows * config.frameCount)
+        precondition(high < rawGlyphs && high * 4 < low * 5)
+        print("Breeze layer bytes at 24 and 60 fps:", low, high)
+
+        // The last colour sample wraps independently of the three playback slots.
+        let width = 242, height = 170
+        config = RenderConfig(imagePath: path, gridWidth: width, gridHeight: height,
+                              scale: 2, fps: 60, loopSeconds: 13.0 / 6, effect: .breeze)
+        let layers = try baker.bakeBreezeCharacters(image: image, config: config)
+        precondition(!layers.colourSamples.isMultiple(of: 3))
+        let player = try MetalPlayer(device: device, library: library, frameSource: nil, breeze: layers,
+                                     gridWidth: width, gridHeight: height, scale: config.scale)
+        let descriptor = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: .bgra8Unorm, width: width, height: height, mipmapped: false)
+        descriptor.storageMode = .shared
+        descriptor.usage = .renderTarget
+        let target = device.makeTexture(descriptor: descriptor)!
+        func render(_ frame: Int) throws -> [UInt32] {
+            _ = try player.renderOffscreen(frameIndex: frame, style: .chars, to: target)
+            var pixels = [UInt32](repeating: 0, count: width * height)
+            target.getBytes(&pixels, bytesPerRow: width * 4, from: MTLRegionMake2D(0, 0, width, height), mipmapLevel: 0)
+            return pixels
+        }
+        let count = config.frameCount
+        let reference = try baker.bakeToMemory(cgImage: image, config: config).memoryLoop!
+        let packed = MmapBuffer<UInt8>(count: reference.rawFrameBytes)!
+        let glyphs = MmapBuffer<UInt8>(count: config.cols * config.rows)!
+        let sequential = try (0..<count).map(render)
+        precondition(sequential[0] != sequential[count - 1])
+        // A coprime stride visits every frame, crossing both batch and keyframe boundaries.
+        let seeks = (0..<count).map { ($0 * 47) % count }
+        var previous = -1
+        for frame in [count, -1, 0, 0, 47, 48, 49, 95, 96, count - 1, count + 1] + seeks {
+            let index = (frame % count + count) % count
+            precondition(reference.decodeFrame(at: index, into: packed.baseAddress, dstCapacity: packed.count))
+            layers.glyphs.decode(index, after: previous, into: glyphs)
+            previous = index
+            for cell in 0..<glyphs.count {
+                precondition(glyphs[cell] == resolvedGlyph(in: packed, cell: cell))
+            }
+            let actual = try render(frame)
+            precondition(actual == sequential[index], "Seek to frame \(frame) changed pixels")
+        }
+        print("Matched sequential and random playback on", count, "frames at", width, "×", height)
     }
 
     // Two thin lines in the same cell used to merge into one background tone.
