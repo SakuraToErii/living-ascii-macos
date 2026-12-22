@@ -301,7 +301,12 @@ enum GlyphData {
 
     // A unit stroke reaches the ink colour. The signed background balances the actual
     // Menlo coverage so changing letters preserves the average colour of a cell.
-    static func buildBreezeAtlas(device: MTLDevice, scale: Int) -> MTLTexture? {
+    struct BreezeAtlas {
+        let texture: MTLTexture
+        let templates: [Float16]
+    }
+
+    static func buildBreezeAtlas(device: MTLDevice, scale: Int) -> BreezeAtlas? {
         guard let atlas = buildCharsAtlas(device: device, scale: scale) else { return nil }
         let width = atlas.texture.width
         let height = atlas.cellH
@@ -330,7 +335,29 @@ enum GlyphData {
         descriptor.usage = .shaderRead
         guard let texture = device.makeTexture(descriptor: descriptor) else { return nil }
         texture.replace(region: region, mipmapLevel: 0, withBytes: balanced, bytesPerRow: width)
-        return texture
+        // Match the actual font at this scale against the baker's top-down 5×7 samples.
+        // Center and normalize each template so contrast and stroke area do not bias the fit.
+        var templates = [Float16]()
+        templates.reserveCapacity(glyphCount * cellW * cellH)
+        for glyph in 0..<glyphCount {
+            var samples = [Float]()
+            for y in 0..<cellH {
+                for x in 0..<cellW {
+                    let left = glyph * atlas.cellW + x * scale
+                    let bottom = height - (y + 1) * scale
+                    var sum = 0
+                    for row in bottom..<(bottom + scale) {
+                        for col in left..<(left + scale) { sum += Int(balanced[row * width + col]) }
+                    }
+                    samples.append(Float(sum) / Float(scale * scale * 127))
+                }
+            }
+            let mean = samples.reduce(0, +) / Float(samples.count)
+            let centered = samples.map { $0 - mean }
+            let norm = sqrt(centered.reduce(0) { $0 + $1 * $1 })
+            templates += centered.map { norm > 0 ? Float16($0 / norm) : 0 }
+        }
+        return BreezeAtlas(texture: texture, templates: templates)
     }
 
     private static func makeR8Texture(device: MTLDevice, width: Int, height: Int, pixels: [UInt8]) -> MTLTexture? {

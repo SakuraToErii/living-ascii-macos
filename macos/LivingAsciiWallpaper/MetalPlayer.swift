@@ -162,7 +162,7 @@ final class MetalSharedResources {
 
     typealias CharsAtlas = (texture: MTLTexture, cellW: Int, cellH: Int, isBitmap: Bool)
     private var charsAtlases: [SIMD3<Int>: CharsAtlas] = [:]
-    private var breezeAtlases: [Int: MTLTexture] = [:]
+    private var breezeAtlases: [Int: GlyphData.BreezeAtlas] = [:]
 
     func charsAtlas(scale: Int, width: Int, height: Int) -> CharsAtlas? {
         let key = SIMD3(scale, width, height)
@@ -172,7 +172,7 @@ final class MetalSharedResources {
         return atlas
     }
 
-    func breezeAtlas(scale: Int) -> MTLTexture? {
+    func breezeAtlas(scale: Int) -> GlyphData.BreezeAtlas? {
         if let atlas = breezeAtlases[scale] { return atlas }
         let atlas = GlyphData.buildBreezeAtlas(device: device, scale: scale)
         breezeAtlases[scale] = atlas
@@ -897,6 +897,9 @@ final class MetalPlayer {
             frameCellOffset: cellOffset
         )
 
+        GlyphData.covers.withUnsafeBytes {
+            enc.setFragmentBytes($0.baseAddress!, length: $0.count, index: 3)
+        }
         switch style {
         case .pixel:
             guard let pixelAtlas = resources.pixelAtlas else { throw PlayerError.textureFailed("pixelAtlas") }

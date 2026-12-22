@@ -42,7 +42,7 @@ enum CacheStore {
         let windStr = config.windDegrees.map { String(format: "%.4f", $0) } ?? "auto"
 
         var key = [
-            "v1",
+            "glyph-tone-v2",
             String(fileSize),
             String(format: "%.6f", mtime),
             config.imagePath,

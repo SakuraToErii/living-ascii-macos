@@ -5,6 +5,7 @@ import Metal
 @main
 struct BreezeTests {
     static func main() throws {
+        try verifyShortRuns()
         let device = MTLCreateSystemDefaultDevice()!
         let library = try device.makeLibrary(URL: URL(fileURLWithPath: CommandLine.arguments[1]))
         let baker = MetalBaker(device: device, library: library)
@@ -117,6 +118,25 @@ struct BreezeTests {
         try verifyTextCoverage(device: device, library: library, baker: baker)
     }
 
+    // The two short runs cross the seam and the boundary between the two stable shapes.
+    // The second cell keeps the same letter with a different stroke polarity.
+    static func verifyShortRuns() throws {
+        let raw: [UInt8] = [9, 2, 2, 2, 7, 3, 3, 3, 3, 9]
+        let expected: [UInt8] = [3, 2, 2, 2, 2, 3, 3, 3, 3, 3]
+        let filter = try GlyphStabilizer(cellCount: 2)
+        var frames = [[UInt8]]()
+        for step in GlyphStabilizer.frames(raw.count) {
+            let index = (step + raw.count) % raw.count
+            let second: UInt8 = (1...4).contains(index) ? 0x83 : 0x43
+            let bytes: [UInt8] = [raw[index], 0, second, 0]
+            bytes.withUnsafeBufferPointer {
+                if let result = filter.push($0.baseAddress!, stride: 2) { frames.append(Array(result)) }
+            }
+        }
+        precondition(frames.map { $0[0] } == expected)
+        precondition(frames.map { $0[1] } == raw.indices.map { (1...4).contains($0) ? 0x83 : 0x43 })
+    }
+
     // A one-second hold can pass a motion check even when individual frames lag behind.
     static func verifyGlyphCadence(device: MTLDevice, library: MTLLibrary, baker: MetalBaker) throws {
         let path = CommandLine.arguments[2]
@@ -143,7 +163,7 @@ struct BreezeTests {
             target.getBytes(&pixels, bytesPerRow: width * 4, from: MTLRegionMake2D(0, 0, width, height), mipmapLevel: 0)
             var changed = 0
             for cell in lastGlyph.indices {
-                let glyph = resolvedGlyph(in: packed, cell: cell)
+                let glyph = resolvedGlyph(in: packed, cell: cell) & 63
                 let mask = masks[Int(glyph)]
                 let origin = cell / config.cols * config.cellH * width + cell % config.cols * config.cellW
                 var ink: UInt32?
@@ -168,13 +188,10 @@ struct BreezeTests {
     }
 
     private static func resolvedGlyph(in packed: MmapBuffer<UInt8>, cell: Int) -> UInt8 {
-        let glyph = packed[cell * 8 + 3]
-        if glyph != 0 { return glyph }
-        switch packed[cell * 8 + 7] {
-        case 0...31, 224...255: return 3
-        case 96...159: return 2
-        default: return 1
-        }
+        let code = packed[cell * 8 + 3]
+        precondition(code >= 64 && (1..<GlyphData.glyphCount).contains(Int(code & 63)))
+        // The compact stream omits the density tag, preserving matched light/dark strokes.
+        return code >= 192 ? code & 63 : code
     }
 
     static func verifyCompactPlayback(device: MTLDevice, library: MTLLibrary, baker: MetalBaker) throws {
@@ -231,7 +248,8 @@ struct BreezeTests {
         print("Matched sequential and random playback on", count, "frames at", width, "×", height)
     }
 
-    // Two thin lines in the same cell used to merge into one background tone.
+    // A full-strength residual used to draw continuous lines through the paper.
+    // The same line should be faint in the margin and stronger on the letter.
     static func verifyFineLines(device: MTLDevice, library: MTLLibrary, baker: MetalBaker) throws {
         let width = 310, height = 210
         let context = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: width * 4,
@@ -249,24 +267,40 @@ struct BreezeTests {
         let layers = try baker.bakeBreezeCharacters(image: context.makeImage()!, config: config)
         let player = try MetalPlayer(device: device, library: library, frameSource: nil, breeze: layers,
                                      gridWidth: width, gridHeight: height, scale: config.scale)
+        let zero = device.makeTexture(descriptor: .texture2DDescriptor(
+            pixelFormat: .r8Snorm, width: 1, height: 1, mipmapped: false))!
+        var neutral: Int8 = 0
+        zero.replace(region: MTLRegionMake2D(0, 0, 1, 1), mipmapLevel: 0, withBytes: &neutral, bytesPerRow: 1)
+        let flat = BreezeLayers(atlas: layers.atlas, detail: zero, motionBuffer: layers.motionBuffer,
+                                motionRowBytes: layers.motionRowBytes, cells: layers.cells, unpack: layers.unpack,
+                                glyphs: layers.glyphs, colourSamples: layers.colourSamples, frameCount: layers.frameCount)
+        let control = try MetalPlayer(device: device, library: library, frameSource: nil, breeze: flat,
+                                      gridWidth: width, gridHeight: height, scale: config.scale)
         let descriptor = MTLTextureDescriptor.texture2DDescriptor(
             pixelFormat: .bgra8Unorm, width: width, height: height, mipmapped: false)
         descriptor.storageMode = .shared
         descriptor.usage = .renderTarget
         let target = device.makeTexture(descriptor: descriptor)!
         var pixels = [UInt32](repeating: 0, count: width * height)
+        var baseline = pixels
         for frame in [0, 7, config.frameCount - 1, config.frameCount] {
+            _ = try control.renderOffscreen(frameIndex: frame, style: .chars, to: target)
+            target.getBytes(&baseline, bytesPerRow: width * 4, from: MTLRegionMake2D(0, 0, width, height), mipmapLevel: 0)
             _ = try player.renderOffscreen(frameIndex: frame, style: .chars, to: target)
             target.getBytes(&pixels, bytesPerRow: width * 4, from: MTLRegionMake2D(0, 0, width, height), mipmapLevel: 0)
-            // Sample the same blank margin beside the glyph at each height.
+            var strongest = 0
             for x in stride(from: 30, to: width - 30, by: config.cellW) {
-                func green(_ offset: Int) -> Int {
-                    Int((pixels[(firstRow + offset) * width + x] >> 8) & 255)
+                func residual(_ y: Int, _ dx: Int) -> Int {
+                    let i = (firstRow + y) * width + x + dx
+                    return Int((pixels[i] >> 8) & 255) - Int((baseline[i] >> 8) & 255)
                 }
-                precondition(green(2) > green(6) + 20 && green(6) > green(10) + 20)
+                // The paper retains at most 27% of a quarter-range residual (18 levels).
+                precondition((1...18).contains(residual(2, 0)) && (1...18).contains(-residual(10, 0)))
+                for dx in 1..<config.cellW { strongest = max(strongest, -residual(10, dx)) }
             }
+            precondition(strongest > 20)
         }
-        print("Passed bright and dark lines inside one character cell")
+        print("Passed attenuated detail on paper and strong detail on strokes")
     }
 
     // A valid glyph ID alone cannot detect clipped strokes or ink matching the background.

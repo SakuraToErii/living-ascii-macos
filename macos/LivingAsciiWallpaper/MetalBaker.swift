@@ -28,6 +28,109 @@ enum BakeTarget {
     case disk(path: String)
 }
 
+// Two short, overlapping windows reject one-frame and two-frame excursions.
+// Only the glyph byte (including polarity) is delayed. Motion and block colour
+// retain their own samples at the centre frame.
+final class GlyphStabilizer {
+    private static let radii = [2, 3]
+    static let delay = radii.reduce(0, +)
+    private var windows: [[MmapBuffer<UInt8>]]
+    private let output: MmapBuffer<UInt8>
+    private var received = 0
+
+    init(cellCount: Int) throws {
+        func buffer() throws -> MmapBuffer<UInt8> {
+            guard let frame = MmapBuffer<UInt8>(count: cellCount) else {
+                throw BakerError.metalInitFailed("Glyph window")
+            }
+            return frame
+        }
+        windows = try Self.radii.map { radius in
+            try (0..<(radius * 2 + 1)).map { _ in try buffer() }
+        }
+        output = try buffer()
+    }
+
+    // Feed five neighbours from each end so the same rule spans the loop seam.
+    static func frames(_ count: Int) -> Range<Int> { -delay..<(count + delay) }
+
+    static func phase(_ frame: Int, count: Int) -> Float {
+        Float((frame % count + count) % count) / Float(count)
+    }
+
+    func push(_ bytes: UnsafePointer<UInt8>, stride: Int = 1) -> UnsafeBufferPointer<UInt8>? {
+        received += 1
+        var needed = 1
+        for (pass, radius) in Self.radii.enumerated() {
+            let next = windows[pass].removeFirst()
+            if pass == 0 {
+                if stride == 1 {
+                    next.baseAddress.update(from: bytes, count: next.count)
+                } else {
+                    for i in 0..<next.count { next[i] = bytes[i * stride] }
+                }
+            } else {
+                next.baseAddress.update(from: output.baseAddress, count: next.count)
+            }
+            windows[pass].append(next)
+            needed += 2 * radius
+            if received < needed { return nil }
+            let window = windows[pass]
+            let center = window[radius].baseAddress
+            let left = window[radius - 1].baseAddress
+            let right = window[radius + 1].baseAddress
+            for i in 0..<next.count {
+                let glyph = center[i]
+                output[i] = glyph
+                if left[i] == glyph && right[i] == glyph { continue }
+                let before = radius - (left[i] == glyph ? 2 : 1)
+                let after = radius + (right[i] == glyph ? 2 : 1)
+                if after - before > radius { continue }
+                let p = window[before][i]
+                let n = window[after][i]
+                if p == glyph || n == glyph { continue }
+                if p == n || p == window[before - 1][i] {
+                    output[i] = p
+                } else if n == window[after + 1][i] {
+                    output[i] = n
+                }
+            }
+        }
+        return UnsafeBufferPointer(start: output.baseAddress, count: output.count)
+    }
+}
+
+// The serial write queue owns these buffers. A packed cell is two RGBA8 pixels,
+// with its glyph code in the first alpha byte.
+private final class PackedFrameWindow {
+    private let stabilizer: GlyphStabilizer
+    private var frames: [MmapBuffer<UInt8>]
+    private let region: MTLRegion
+
+    init(cols: Int, rows: Int) throws {
+        region = MTLRegionMake2D(0, 0, cols * 2, rows)
+        stabilizer = try GlyphStabilizer(cellCount: cols * rows)
+        frames = try (0...GlyphStabilizer.delay).map { _ in
+            guard let data = MmapBuffer<UInt8>(count: cols * rows * 8) else {
+                throw BakerError.metalInitFailed("Packed frame window")
+            }
+            return data
+        }
+    }
+
+    func append(_ texture: MTLTexture, frame: Int, to sink: BakeSink) throws -> Int? {
+        let current = frames.removeFirst()
+        texture.getBytes(current.baseAddress, bytesPerRow: region.size.width * 4, from: region, mipmapLevel: 0)
+        frames.append(current)
+        guard let glyphs = stabilizer.push(current.baseAddress + 3, stride: 8) else { return nil }
+        let ready = frames[0].baseAddress
+        for i in glyphs.indices { ready[i * 8 + 3] = glyphs[i] }
+        let index = frame - GlyphStabilizer.delay
+        try sink.writeFrame(index: index, rawBytes: ready)
+        return index
+    }
+}
+
 private enum BakeSink {
     case memory(InMemoryLoopBuilder)
     case disk(CacheWriter)
@@ -153,8 +256,6 @@ private struct AsciiReduceUniforms {
     var sat: Float
     var glyphBoost: Float
     var highlightBoost: Float
-    var lift: Float
-    var pad: Float = 0
 }
 
 private struct EffectReduceUniforms {
@@ -171,7 +272,6 @@ private struct EffectReduceUniforms {
     var sat: Float
     var glyphBoost: Float
     var highlightBoost: Float
-    var lift: Float
 }
 
 private struct Mulberry32 {
@@ -537,21 +637,13 @@ final class MetalBaker {
                 packedTextures.append(tex)
             }
 
-            var coversArr = GlyphData.covers
-            guard let coversBuf = device.makeBuffer(
-                bytes: &coversArr,
-                length: coversArr.count * MemoryLayout<Float>.stride,
-                options: .storageModeShared
-            ) else {
-                throw BakerError.metalInitFailed("coversBuf")
-            }
-
+            let templates = try glyphTemplates(scale: config.scale)
             // Always release all temporary bake GPU pages back to the OS kernel on completion or error
             defer {
                 purge(
                     maps.texture, photoTex, noiseTex, normalTex, relightTex,
                     baseVertBuf, indexBuf, geomBuf, staticBuf, rqBuf,
-                    colorResolvedTex, dirTex, packedTextures[0], packedTextures[1], coversBuf
+                    colorResolvedTex, dirTex, packedTextures[0], packedTextures[1]
                 )
             }
 
@@ -563,8 +655,7 @@ final class MetalBaker {
                 scale: Float(config.scale),
                 sat: 0.97,
                 glyphBoost: 2.0,
-                highlightBoost: 1.3,
-                lift: 1.0
+                highlightBoost: 1.3
             )
 
             // 9. Stream frames into BakeSink (InMemoryLoopBuilder or CacheWriter v2) with 2-in-flight GPU/CPU pipelining
@@ -575,22 +666,17 @@ final class MetalBaker {
                 frameCount: frameCount,
                 fps: config.fps
             )
-            let rawFrameBytes = cols * 2 * rows * 4
-            let rawRowBytes = cols * 2 * 4
-            let readbackPtr = UnsafeMutablePointer<UInt8>.allocate(capacity: rawFrameBytes)
+            let pending = try PackedFrameWindow(cols: cols, rows: rows)
             let writeQueue = DispatchQueue(label: "com.livingascii.bake.write", qos: .utility)
             let slotSemaphore = DispatchSemaphore(value: 2)
             let writeGroup = DispatchGroup()
             let writeErrLock = NSLock()
             var writeError: Error? = nil
 
-            defer {
-                writeGroup.wait()
-                readbackPtr.deallocate()
-            }
+            defer { writeGroup.wait() }
 
             do {
-                for frame in 0..<frameCount {
+                for frame in GlyphStabilizer.frames(frameCount) {
                     writeErrLock.lock()
                     let existingErr = writeError
                     writeErrLock.unlock()
@@ -621,7 +707,7 @@ final class MetalBaker {
                     var submittedCmd: MTLCommandBuffer?
                     do {
                         try autoreleasepool {
-                            let t = Float(frame) / Float(frameCount)
+                            let t = GlyphStabilizer.phase(frame, count: frameCount)
                             let tau: Float = 2.0 * .pi
                             fieldU.t = t
                             fieldU.lean = 0.3 * sin(tau * t)
@@ -727,7 +813,7 @@ final class MetalBaker {
                                 enc.setTexture(dirTex, index: 1)
                                 enc.setTexture(packedTex, index: 2)
                                 enc.setBytes(&asciiU, length: MemoryLayout<AsciiReduceUniforms>.stride, index: 0)
-                                enc.setBuffer(coversBuf, offset: 0, index: 1)
+                                templates.withUnsafeBytes { enc.setBytes($0.baseAddress!, length: $0.count, index: 4) }
                                 dispatch2D(enc, pso: asciiReducePSO, width: cols, height: rows)
                                 enc.endEncoding()
                             }
@@ -768,15 +854,10 @@ final class MetalBaker {
                             return
                         }
 
-                        packedTex.getBytes(
-                            readbackPtr,
-                            bytesPerRow: rawRowBytes,
-                            from: MTLRegionMake2D(0, 0, cols * 2, rows),
-                            mipmapLevel: 0
-                        )
                         do {
-                            try sink.writeFrame(index: frame, rawBytes: readbackPtr)
-                            progress?(Double(frame + 1) / Double(frameCount))
+                            if let index = try pending.append(packedTex, frame: frame, to: sink) {
+                                progress?(Double(index + 1) / Double(frameCount))
+                            }
                         } catch {
                             writeErrLock.lock()
                             if writeError == nil { writeError = error }
@@ -806,7 +887,7 @@ final class MetalBaker {
             let finished = try sink.finish(keepingPaths: keepingCachePaths)
 
             let elapsedMs = (CFAbsoluteTimeGetCurrent() - startTime) * 1000.0
-            let rawTotal = UInt64(rawFrameBytes) * UInt64(frameCount)
+            let rawTotal = UInt64(cols * rows * 8) * UInt64(frameCount)
 
             return BakeResult(
                 cachePath: finished.cachePath,
@@ -848,12 +929,10 @@ final class MetalBaker {
         let frameCount = config.frameCount
 
         var packedTextures: [MTLTexture] = []
-        var coversBuf: MTLBuffer? = nil
 
         defer {
             purge(maps.texture, photoTex)
             for tex in packedTextures { purge(tex) }
-            if let coversBuf { purge(coversBuf) }
         }
 
         if shouldCancel?() == true { throw BakerError.cancelled }
@@ -873,16 +952,7 @@ final class MetalBaker {
             packedTextures.append(tex)
         }
 
-        var coversArr = GlyphData.covers
-        guard let cBuf = device.makeBuffer(
-            bytes: &coversArr,
-            length: coversArr.count * MemoryLayout<Float>.stride,
-            options: .storageModeShared
-        ) else {
-            throw BakerError.metalInitFailed("coversBuf")
-        }
-        coversBuf = cBuf
-
+        let templates = try glyphTemplates(scale: config.scale)
         var effectU = EffectReduceUniforms(
             cols: UInt32(cols),
             rows: UInt32(rows),
@@ -896,8 +966,7 @@ final class MetalBaker {
             amp: config.amp,
             sat: 0.97,
             glyphBoost: 2.0,
-            highlightBoost: 1.3,
-            lift: 1.0
+            highlightBoost: 1.3
         )
 
         let sink = try BakeSink.make(
@@ -907,22 +976,17 @@ final class MetalBaker {
             frameCount: frameCount,
             fps: config.fps
         )
-        let rawFrameBytes = cols * 2 * rows * 4
-        let rawRowBytes = cols * 2 * 4
-        let readbackPtr = UnsafeMutablePointer<UInt8>.allocate(capacity: rawFrameBytes)
+        let pending = try PackedFrameWindow(cols: cols, rows: rows)
         let writeQueue = DispatchQueue(label: "com.livingascii.bake.write", qos: .utility)
         let slotSemaphore = DispatchSemaphore(value: 2)
         let writeGroup = DispatchGroup()
         let writeErrLock = NSLock()
         var writeError: Error? = nil
 
-        defer {
-            writeGroup.wait()
-            readbackPtr.deallocate()
-        }
+        defer { writeGroup.wait() }
 
         do {
-            for frame in 0..<frameCount {
+            for frame in GlyphStabilizer.frames(frameCount) {
                 writeErrLock.lock()
                 let existingErr = writeError
                 writeErrLock.unlock()
@@ -952,7 +1016,7 @@ final class MetalBaker {
                 var submittedCmd: MTLCommandBuffer?
                 do {
                     try autoreleasepool {
-                        let tNorm = Float(frame) / Float(frameCount)
+                        let tNorm = GlyphStabilizer.phase(frame, count: frameCount)
                         guard let cmd = queue.makeCommandBuffer(),
                               let enc = cmd.makeComputeCommandEncoder()
                         else {
@@ -964,7 +1028,7 @@ final class MetalBaker {
                         effectU.t = tNorm
                         enc.setTexture(packedTex, index: 2)
                         enc.setBytes(&effectU, length: MemoryLayout<EffectReduceUniforms>.stride, index: 0)
-                        enc.setBuffer(cBuf, offset: 0, index: 1)
+                        templates.withUnsafeBytes { enc.setBytes($0.baseAddress!, length: $0.count, index: 4) }
                         dispatch2D(enc, pso: effectPSO, width: cols, height: rows)
                         enc.endEncoding()
                         cmd.commit()
@@ -1002,15 +1066,10 @@ final class MetalBaker {
                         return
                     }
 
-                    packedTex.getBytes(
-                        readbackPtr,
-                        bytesPerRow: rawRowBytes,
-                        from: MTLRegionMake2D(0, 0, cols * 2, rows),
-                        mipmapLevel: 0
-                    )
                     do {
-                        try sink.writeFrame(index: frame, rawBytes: readbackPtr)
-                        progress?(Double(frame + 1) / Double(frameCount))
+                        if let index = try pending.append(packedTex, frame: frame, to: sink) {
+                            progress?(Double(index + 1) / Double(frameCount))
+                        }
                     } catch {
                         writeErrLock.lock()
                         if writeError == nil { writeError = error }
@@ -1038,7 +1097,7 @@ final class MetalBaker {
 
         let finished = try sink.finish(keepingPaths: keepingCachePaths)
         let elapsedMs = (CFAbsoluteTimeGetCurrent() - startTime) * 1000.0
-        let rawTotal = UInt64(rawFrameBytes) * UInt64(frameCount)
+        let rawTotal = UInt64(cols * rows * 8) * UInt64(frameCount)
 
         return BakeResult(
             cachePath: finished.cachePath,
@@ -1655,6 +1714,13 @@ final class MetalBaker {
         return (sun, half)
     }
 
+    private func glyphTemplates(scale: Int) throws -> [Float16] {
+        guard let atlas = resources.breezeAtlas(scale: scale) else {
+            throw BakerError.metalInitFailed("Character atlas")
+        }
+        return atlas.templates
+    }
+
     private func makePrivateTex(width: Int, height: Int, format: MTLPixelFormat, usage: MTLTextureUsage) throws -> MTLTexture {
         let desc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: format, width: width, height: height, mipmapped: false)
         desc.storageMode = .private
@@ -1745,17 +1811,18 @@ extension MetalBaker {
             invRes: SIMD2(1 / Float(width), 1 / Float(height)),
             cell: SIMD2(Float(config.cellW), Float(config.cellH)),
             scale: Float(config.scale), t: 0, windRad: Float(wind), lightRad: 0,
-            aspect: Float(aspect), amp: config.amp, sat: 0.97, glyphBoost: 1.82, highlightBoost: 1.3, lift: 1
+            aspect: Float(aspect), amp: config.amp, sat: 0.97, glyphBoost: 1.82, highlightBoost: 1.3
         )
-        let covers = GlyphData.covers
         var glyphs = BreezeGlyphStream.Builder(cellCount: cellCount)
-        for first in stride(from: 0, to: config.frameCount, by: batchFrames) {
-            let end = min(first + batchFrames, config.frameCount)
+        let stabilizer = try GlyphStabilizer(cellCount: cellCount)
+        let frames = GlyphStabilizer.frames(config.frameCount)
+        for first in stride(from: frames.lowerBound, to: frames.upperBound, by: batchFrames) {
+            let end = min(first + batchFrames, frames.upperBound)
             try autoreleasepool {
                 guard let command = queue.makeCommandBuffer(), let encoder = command.makeComputeCommandEncoder() else {
                     throw BakerError.metalInitFailed("Breeze encoder")
                 }
-                if first == 0 && includeDetail {
+                if first == frames.lowerBound && includeDetail {
                     let detailPipeline = try makeComputePipeline("breezeDetailKernel")
                     encoder.setComputePipelineState(detailPipeline)
                     encoder.setTexture(photo, index: 0)
@@ -1764,7 +1831,7 @@ extension MetalBaker {
                     dispatch2D(encoder, pso: detailPipeline, width: detail.width, height: detail.height)
                 }
                 encoder.setTexture(maps.texture, index: 1)
-                if first == 0 {
+                if first == frames.lowerBound {
                     encoder.setComputePipelineState(colours)
                     encoder.setTexture(photo, index: 0)
                     var rowBytes = UInt32(motionRowBytes)
@@ -1775,13 +1842,15 @@ extension MetalBaker {
                     encoder.dispatchThreads(MTLSize(width: config.cols, height: config.rows, depth: colourSamples),
                                             threadsPerThreadgroup: MTLSize(width: 8, height: 8, depth: 1))
                 }
+                atlas.templates.withUnsafeBytes {
+                    encoder.setBytes($0.baseAddress!, length: $0.count, index: 4)
+                }
                 for frame in first..<end {
-                    settings.t = Float(frame) / Float(config.frameCount)
+                    settings.t = GlyphStabilizer.phase(frame, count: config.frameCount)
                     encoder.setComputePipelineState(reduce)
                     encoder.setTexture(photo, index: 0)
                     encoder.setTexture(packed, index: 2)
                     encoder.setBytes(&settings, length: MemoryLayout<EffectReduceUniforms>.stride, index: 0)
-                    covers.withUnsafeBytes { encoder.setBytes($0.baseAddress!, length: $0.count, index: 1) }
                     dispatch2D(encoder, pso: reduce, width: config.cols, height: config.rows)
 
                     var frameOffset = UInt32((frame - first) * cellCount)
@@ -1798,12 +1867,12 @@ extension MetalBaker {
             }
             let bytes = staging.contents().assumingMemoryBound(to: UInt8.self)
             for i in 0..<(end - first) {
-                glyphs.append(UnsafeBufferPointer(start: bytes + i * cellCount, count: cellCount))
+                if let frame = stabilizer.push(bytes + i * cellCount) { glyphs.append(frame) }
             }
         }
         let unpack = BreezeUnpackUniforms(cellStepUv: settings.cell * settings.invRes,
                                           glyphBoost: settings.glyphBoost, highlightBoost: settings.highlightBoost)
-        return BreezeLayers(atlas: atlas, detail: detail, motionBuffer: motion, motionRowBytes: motionRowBytes,
+        return BreezeLayers(atlas: atlas.texture, detail: detail, motionBuffer: motion, motionRowBytes: motionRowBytes,
                             cells: cells, unpack: unpack, glyphs: try glyphs.finish(),
                             colourSamples: colourSamples, frameCount: config.frameCount)
     }

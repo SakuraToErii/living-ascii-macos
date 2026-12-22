@@ -453,55 +453,108 @@ kernel void cullVisibilityKernel(
 // 4. Single-Pass ASCII Reduction & Packing Compute Kernel (src/ascii.js)
 // ============================================================================
 
-struct AsciiReduceUniforms {
-    uint cols;
-    uint rows;
-    float2 invRes;
-    float2 cell;
-    float scale;
-    float sat;
-    float glyphBoost;
-    float highlightBoost;
-    float lift;
-    float _pad;
+// The legacy density ramp starts with a space. Follow its stroke angle with
+// a dash, colon or dot when rendering text, including previously cached cells.
+inline uint textGlyph(uint index, uint angle) {
+    if (index != 0u) return min(index, 41u);
+    uint fromHorizontal = min(angle, 255u - angle);
+    return fromHorizontal < 32u ? 3u : (fromHorizontal >= 96u ? 2u : 1u);
+}
+
+// Preserve the cell colour wherever there is room for a light stroke.
+// Close to white, give the background just enough headroom for the stroke.
+inline void ensureTextContrast(thread float3& ink, thread float3& base) {
+    float brightness = luma709(base);
+    float minimum = mix(0.11f, 0.06f, brightness);
+    float deficit = minimum - luma709(ink - base);
+    if (deficit <= 0.0f) return;
+    // Compress just the highlights so neighbouring whites retain their gradation.
+    base -= min(deficit, 0.70f * max(0.0f, brightness - 0.90f));
+    ink = saturate(ink + max(0.0f, minimum - luma709(ink - base)));
+    base = saturate(base - max(0.0f, minimum - luma709(ink - base)));
+}
+
+// Six bits index the atlas. The top two distinguish matched light and dark strokes.
+constant uint glyphBits = 63u;
+constant uint lightStroke = 64u;
+constant uint darkStroke = 128u;
+// The remaining tag marks new density-ramp cells. Untagged cells retain the legacy RGB layout.
+constant uint densityStroke = 192u;
+constant uint glyphCount = 42u;
+constant uint cellSamples = 35u;
+
+struct CellLuma {
+    float samples[cellSamples];
+    float sum;
+    float squared;
 };
 
-kernel void asciiReducePackKernel(
-    texture2d<half, access::sample> tColor [[texture(0)]],
-    texture2d<half, access::sample> tDir [[texture(1)]],
-    texture2d<float, access::write> tPacked [[texture(2)]],
-    constant AsciiReduceUniforms& u [[buffer(0)]],
-    constant float* covers [[buffer(1)]],
-    uint2 gid [[thread_position_in_grid]]
-) {
-    if (gid.x >= u.cols || gid.y >= u.rows) return;
-    constexpr sampler s(coord::normalized, address::clamp_to_edge, filter::linear);
-
-    float2 cellOrigin = float2(gid) * u.cell;
-    float3 sum = float3(0.0f);
-    float3 mxCol = float3(0.0f);
-    float3 dir = float3(0.0f);
-
-    for (int y = 0; y < 7; y++) {
-        for (int x = 0; x < 5; x++) {
-            float2 uv = (cellOrigin + (float2(float(x), float(y)) + 0.5f) * u.scale) * u.invRes;
-            float3 c = clamp(float3(tColor.sample(s, uv).rgb), 0.0f, 16.0f);
-            sum += c;
-            mxCol = max(mxCol, c);
-            dir += float3(tDir.sample(s, uv).rgb);
+// Fit the actual 5x7 font footprint only where it explains a strong local edge.
+// The thresholds keep smooth painted regions on the directional density ramp.
+inline uint matchGlyph(thread const CellLuma& cell, constant half* templates) {
+    float norm = sqrt(max(0.0f, cell.squared - cell.sum * cell.sum / float(cellSamples)));
+    if (norm <= 0.32f) return 0u;
+    float score = 0.0f;
+    uint choice = 0u;
+    for (uint g = 1u; g < glyphCount; ++g) {
+        float projection = 0.0f;
+        for (uint i = 0u; i < cellSamples; ++i) {
+            projection += cell.samples[i] * float(templates[g * cellSamples + i]);
+        }
+        float fit = abs(projection) * (projection < 0.0f ? 0.86f : 1.0f);
+        // Prefer single straight strokes over #, @ and the heaviest row of the atlas.
+        if (g == 8u || g == 9u || g >= 34u) fit *= 0.83f;
+        if (g == 3u || g == 12u || g == 14u || g == 16u || g == 17u) fit *= 1.22f;
+        if (fit > score) {
+            score = fit;
+            choice = g | (projection < 0.0f ? darkStroke : lightStroke);
         }
     }
+    return score > max(0.47f, 0.60f * norm) ? choice : 0u;
+}
 
-    float coh = dir.z > 1e-4f ? length(dir.xy) / dir.z : 0.0f;
-    float cover = dir.z * (1.0f / 35.0f);
-    float theta = dir.z > 1e-4f ? glMod(0.5f * atan2(dir.y, dir.x), PI) : 0.0f;
-    float bin = glMod(floor(theta * (8.0f / PI) + 0.5f), 8.0f);
-    float conf = clamp(coh * smoothstep(0.15f, 0.6f, cover), 0.0f, 1.0f);
+inline half3 glyphTone(half3 mean, half3 ink, half luminance, half mask, uint code) {
+    code &= ~glyphBits;
+    half3 paper = mean * 0.991h;
+    half3 light = max((ink - mean) * 0.99h, half3(0.097h + 0.013h * luminance));
+    half limit = mix(0.33h, 0.13h, smoothstep(0.55h, 0.85h, luminance));
+    half3 stroke = min(light, min(1.0h - paper, half3(limit)));
+    if (code == darkStroke) stroke = -min(paper * 0.39h, half3(0.23h));
+    else if (code == lightStroke) stroke = min(half3(0.285h), 1.0h - paper);
+    return paper + stroke * mask;
+}
 
-    float3 lin = mix(sum * (1.0f / 35.0f), mxCol, 0.3f);
+inline void cellColours(float3 colour, float2 centre, float glyphBoost, float highlightBoost,
+                        thread float3& ink, thread float3& mean) {
+    float luma = luma709(colour);
+    float2 radius = (centre - 0.5f) * float2(1.15f, 0.85f);
+    float vignette = 1.0f - 0.22f * pow(saturate(dot(radius, radius) * 2.4f), 1.6f);
+    mean = colour * (0.82f + 0.17f * smoothstep(0.15f, 0.7f, luma));
+    float boost = mix(glyphBoost, highlightBoost, smoothstep(0.2f, 0.7f, luma));
+    ink = colour * min(boost, 1.0f / max(max(colour.r, colour.g), max(colour.b, 1e-4f)));
+    float shoulder = smoothstep(0.75f, 1.0f, max(ink.r, max(ink.g, ink.b)));
+    ink = mix(ink, luma709(ink) * float3(1.04f, 1.0f, 0.82f), 0.35f * shoulder);
+    ink = saturate(ink * vignette);
+    mean *= vignette;
+    ensureTextContrast(ink, mean);
+}
+
+static inline void packAsciiCell(
+    uint2 gid,
+    float3 lin,
+    float conf,
+    float theta,
+    float bin,
+    float2 cellCenter,
+    float sat,
+    float glyphBoost,
+    float highlightBoost,
+    uint matched,
+    texture2d<float, access::write> tPacked
+) {
     float3 c = pow(max(lin, 0.0f), float3(1.0f / 2.2f));
     c = clamp(mix(float3(luma709(c)), c, 1.2f) * 1.06f, 0.0f, 1.0f);
-    c = mix(float3(luma709(c)), c, u.sat);
+    c = mix(float3(luma709(c)), c, sat);
 
     float v = smoothstep(0.0f, 0.8f, luma709(c));
     int idx;
@@ -512,30 +565,68 @@ kernel void asciiReducePackKernel(
         idx = int(clamp(floor(pow(v, 1.3f) * 10.0f), 0.0f, 9.0f));
     }
 
-    float l = luma709(c);
-    float f = covers[idx];
-    float target = l * u.lift * (0.82f + 0.17f * smoothstep(0.15f, 0.7f, l));
-    float mx = max(c.r, max(c.g, c.b));
-    float3 hue = c / max(mx, 1e-4f);
-    float boost = mix(u.glyphBoost, u.highlightBoost, smoothstep(0.2f, 0.7f, l));
-    float gv = min(min(1.0f, mx * boost), target / max(f * max(luma709(hue), 1e-4f), 1e-4f));
-    float3 ink = hue * gv;
-    float shoulder = smoothstep(0.75f, 1.0f, gv);
-    ink = mix(ink, float3(luma709(ink)) * float3(1.04f, 1.0f, 0.82f), 0.35f * shoulder);
-    float lg = luma709(ink);
-    float b = f < 0.999f ? clamp((target - f * lg) / ((1.0f - f) * max(l, 1e-4f)), 0.0f, 1.0f / max(mx, 1e-4f)) : 0.0f;
-
-    float2 cellCenter = (float2(gid) * u.cell + u.cell * 0.5f) * u.invRes;
-    float2 vg = (cellCenter - 0.5f) * float2(1.15f, 0.85f);
-    float vig = 1.0f - 0.22f * pow(clamp(dot(vg, vg) * 2.4f, 0.0f, 1.0f), 1.6f);
-
-    float3 inkOut = clamp(ink * vig, 0.0f, 1.0f);
-    float3 bgOut = clamp(c * b * vig, 0.0f, 1.0f);
-    float idxNorm = float(idx) / 255.0f;
     float thetaNorm = clamp(theta / PI, 0.0f, 1.0f);
+    uint angle = uint(rint(thetaNorm * 255.0f));
+    uint code = matched != 0u ? matched : (textGlyph(uint(idx), angle) | densityStroke);
+    float3 ink, mean;
+    cellColours(c, cellCenter, glyphBoost, highlightBoost, ink, mean);
+    tPacked.write(float4(ink, float(code) / 255.0f), uint2(gid.x * 2, gid.y));
+    tPacked.write(float4(mean, thetaNorm), uint2(gid.x * 2 + 1, gid.y));
+}
 
-    tPacked.write(float4(inkOut, idxNorm), uint2(gid.x * 2, gid.y));
-    tPacked.write(float4(bgOut, thetaNorm), uint2(gid.x * 2 + 1, gid.y));
+struct AsciiReduceUniforms {
+    uint cols;
+    uint rows;
+    float2 invRes;
+    float2 cell;
+    float scale;
+    float sat;
+    float glyphBoost;
+    float highlightBoost;
+};
+
+kernel void asciiReducePackKernel(
+    texture2d<half, access::sample> tColor [[texture(0)]],
+    texture2d<half, access::sample> tDir [[texture(1)]],
+    texture2d<float, access::write> tPacked [[texture(2)]],
+    constant AsciiReduceUniforms& u [[buffer(0)]],
+    constant half* templates [[buffer(4)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    if (gid.x >= u.cols || gid.y >= u.rows) return;
+    constexpr sampler s(coord::normalized, address::clamp_to_edge, filter::linear);
+
+    float2 cellOrigin = float2(gid) * u.cell;
+    float3 sum = float3(0.0f);
+    float3 mxCol = float3(0.0f);
+    float3 dir = float3(0.0f);
+    CellLuma cell = {};
+
+    for (int y = 0; y < 7; y++) {
+        for (int x = 0; x < 5; x++) {
+            float2 uv = (cellOrigin + (float2(float(x), float(y)) + 0.5f) * u.scale) * u.invRes;
+            float3 c = clamp(float3(tColor.sample(s, uv).rgb), 0.0f, 16.0f);
+            sum += c;
+            mxCol = max(mxCol, c);
+            float value = luma709(c);
+            cell.samples[5 * y + x] = value;
+            cell.sum += value;
+            cell.squared += value * value;
+            dir += float3(tDir.sample(s, uv).rgb);
+        }
+    }
+
+    float coh = dir.z > 1e-4f ? length(dir.xy) / dir.z : 0.0f;
+    float cover = dir.z * (1.0f / 35.0f);
+    float theta = dir.z > 1e-4f ? glMod(0.5f * atan2(dir.y, dir.x), PI) : 0.0f;
+    float bin = glMod(floor(theta * (8.0f / PI) + 0.5f), 8.0f);
+    float conf = clamp(coh * smoothstep(0.15f, 0.6f, cover), 0.0f, 1.0f);
+
+    // Grass is sampled in linear light. Keep just a small share of the brightest blade.
+    float3 lin = mix(sum / float(cellSamples), mxCol, 0.045f);
+    float2 center = (cellOrigin + 0.5f * u.cell) * u.invRes;
+    packAsciiCell(gid, lin, conf, theta, bin, center, u.sat, u.glyphBoost, u.highlightBoost,
+                  matchGlyph(cell, templates), tPacked);
 }
 
 // ============================================================================
@@ -556,60 +647,7 @@ struct EffectReduceUniforms {
     float  sat;
     float  glyphBoost;
     float  highlightBoost;
-    float  lift;
 };
-
-static inline void packAsciiCell(
-    uint2 gid,
-    float3 lin,
-    float conf,
-    float theta,
-    float bin,
-    float2 cellCenter,
-    float sat,
-    float glyphBoost,
-    float highlightBoost,
-    float lift,
-    constant float* covers,
-    texture2d<float, access::write> tPacked
-) {
-    float3 c = pow(max(lin, 0.0f), float3(1.0f / 2.2f));
-    c = clamp(mix(float3(luma709(c)), c, 1.2f) * 1.06f, 0.0f, 1.0f);
-    c = mix(float3(luma709(c)), c, sat);
-
-    float v = smoothstep(0.0f, 0.8f, luma709(c));
-    int idx;
-    if (conf > 0.3f && v > 0.03f) {
-        int weight = v < 0.12f ? 0 : (v < 0.35f ? 1 : (v < 0.65f ? 2 : 3));
-        idx = 10 + weight * 8 + int(bin);
-    } else {
-        idx = int(clamp(floor(pow(v, 1.3f) * 10.0f), 0.0f, 9.0f));
-    }
-
-    float l = luma709(c);
-    float f = covers[idx];
-    float target = l * lift * (0.82f + 0.17f * smoothstep(0.15f, 0.7f, l));
-    float mx = max(c.r, max(c.g, c.b));
-    float3 hue = c / max(mx, 1e-4f);
-    float boost = mix(glyphBoost, highlightBoost, smoothstep(0.2f, 0.7f, l));
-    float gv = min(min(1.0f, mx * boost), target / max(f * max(luma709(hue), 1e-4f), 1e-4f));
-    float3 ink = hue * gv;
-    float shoulder = smoothstep(0.75f, 1.0f, gv);
-    ink = mix(ink, float3(luma709(ink)) * float3(1.04f, 1.0f, 0.82f), 0.35f * shoulder);
-    float lg = luma709(ink);
-    float b = f < 0.999f ? clamp((target - f * lg) / ((1.0f - f) * max(l, 1e-4f)), 0.0f, 1.0f / max(mx, 1e-4f)) : 0.0f;
-
-    float2 vg = (cellCenter - 0.5f) * float2(1.15f, 0.85f);
-    float vig = 1.0f - 0.22f * pow(clamp(dot(vg, vg) * 2.4f, 0.0f, 1.0f), 1.6f);
-
-    float3 inkOut = clamp(ink * vig, 0.0f, 1.0f);
-    float3 bgOut = clamp(c * b * vig, 0.0f, 1.0f);
-    float idxNorm = float(idx) / 255.0f;
-    float thetaNorm = clamp(theta / PI, 0.0f, 1.0f);
-
-    tPacked.write(float4(inkOut, idxNorm), uint2(gid.x * 2, gid.y));
-    tPacked.write(float4(bgOut, thetaNorm), uint2(gid.x * 2 + 1, gid.y));
-}
 
 struct BreezeEval {
     float2 dispUv;
@@ -661,7 +699,7 @@ kernel void breezeReducePackKernel(
     texture2d<float, access::sample> tMaps [[texture(1)]],
     texture2d<float, access::write> tPacked [[texture(2)]],
     constant EffectReduceUniforms& u [[buffer(0)]],
-    constant float* covers [[buffer(1)]],
+    constant half* templates [[buffer(4)]],
     uint2 gid [[thread_position_in_grid]]
 ) {
     if (gid.x >= u.cols || gid.y >= u.rows) return;
@@ -681,6 +719,7 @@ kernel void breezeReducePackKernel(
     BreezeEval b01 = evalBreeze(uv01, wDir, wPerp, u, tMaps, s, u.t);
     BreezeEval b11 = evalBreeze(uv11, wDir, wPerp, u, tMaps, s, u.t);
 
+    CellLuma cell = {};
     float3 sum = float3(0.0f);
     float3 mxCol = float3(0.0f);
     for (int y = 0; y < 7; y++) {
@@ -692,7 +731,12 @@ kernel void breezeReducePackKernel(
             float2 disp = mix(dispL, dispR, fx);
             float2 uv = (cellOrigin + (float2(float(x), float(y)) + 0.5f) * u.scale) * u.invRes;
             float2 sampleUv = clamp(uv - disp, 0.0f, 1.0f);
-            float3 c = pow(max(tImg.sample(s, sampleUv).rgb, 0.0f), float3(2.2f));
+            float3 sampleColour = tImg.sample(s, sampleUv).rgb;
+            float value = luma709(sampleColour);
+            cell.samples[y * 5 + x] = value;
+            cell.sum += value;
+            cell.squared += value * value;
+            float3 c = pow(max(sampleColour, 0.0f), float3(2.2f));
             sum += c;
             mxCol = max(mxCol, c);
         }
@@ -717,7 +761,8 @@ kernel void breezeReducePackKernel(
     float bin = glMod(floor(theta * (8.0f / PI) + 0.5f), 8.0f);
     float conf = clamp(coh, 0.0f, 1.0f);
 
-    packAsciiCell(gid, lin, conf, theta, bin, cellCenter, u.sat, u.glyphBoost, u.highlightBoost, u.lift, covers, tPacked);
+    packAsciiCell(gid, lin, conf, theta, bin, cellCenter, u.sat, u.glyphBoost, u.highlightBoost,
+                  matchGlyph(cell, templates), tPacked);
 }
 
 // ============================================================================
@@ -790,9 +835,22 @@ vertex FullscreenOut fullscreenVertex(uint vid [[vertex_id]]) {
     return out;
 }
 
+// Both effects store a mean and an ink colour. Center the coverage of the
+// selected stroke to keep its block brightness stable when the glyph changes.
+inline half4 packedTone(uint2 pair, half mask, constant float* covers) {
+    uint code = pair.x >> 24u;
+    half3 ink = unpack_unorm4x8_to_half(pair.x).rgb;
+    half3 mean = unpack_unorm4x8_to_half(pair.y).rgb;
+    half coverage = half(covers[min(code & glyphBits, glyphCount - 1u)]);
+    half centered = (mask - coverage) / max(coverage, 1.0h - coverage);
+    half luminance = dot(mean, half3(0.2126h, 0.7152h, 0.0722h));
+    return half4(glyphTone(mean, ink, luminance, centered, code), 1.0h);
+}
+
 fragment half4 blitPixelFragment(
     FullscreenOut in [[stage_in]],
     constant BlitUniforms& u [[buffer(0)]],
+    constant float* covers [[buffer(3)]],
     device const uint2* packedCells [[buffer(2)]],
     texture2d<half, access::read> tPixelAtlas [[texture(1)]]
 ) {
@@ -801,12 +859,13 @@ fragment half4 blitPixelFragment(
     float2 frac = fract(cellF);
 
     uint2 pair = packedCells[u.frameCellOffset + uint(cell.y) * u.cols + uint(cell.x)];
-    uint idx = min(41u, pair.x >> 24u);
+    uint idx = min(41u, (pair.x >> 24u) & glyphBits);
 
     uint locX = min(4u, uint(frac.x * 5.0f));
     // Pixel atlas rows are bottom-up; Metal fragCoord Y is top-down
     uint locY = 6u - min(6u, uint(frac.y * 7.0f));
     half m = tPixelAtlas.read(uint2(idx * 5u + locX, locY)).r;
+    if ((pair.x >> 24u) > glyphBits) return packedTone(pair, m, covers);
     half3 col = m > 0.5h
         ? unpack_unorm4x8_to_half(pair.x).rgb
         : unpack_unorm4x8_to_half(pair.y).rgb;
@@ -817,6 +876,7 @@ fragment half4 blitVectorFragment(
     FullscreenOut in [[stage_in]],
     constant BlitUniforms& u [[buffer(0)]],
     constant float* dotRadii [[buffer(1)]],
+    constant float* covers [[buffer(3)]],
     device const uint2* packedCells [[buffer(2)]]
 ) {
     float2 cellF = in.position.xy * u.invCellDrawable;
@@ -826,7 +886,7 @@ fragment half4 blitVectorFragment(
     uint2 pair = packedCells[u.frameCellOffset + uint(cell.y) * u.cols + uint(cell.x)];
     half4 inkIdx = unpack_unorm4x8_to_half(pair.x);
     half4 bgAng = unpack_unorm4x8_to_half(pair.y);
-    uint idx = min(41u, pair.x >> 24u);
+    uint idx = min(41u, (pair.x >> 24u) & glyphBits);
 
     // Convert top-down cell frac [0,1] to Y-up 5x7 local coords centered at (0,0) in FP16
     half2 q = half2((frac.x - 0.5h) * 5.0h, (0.5h - frac.y) * 7.0h);
@@ -846,34 +906,15 @@ fragment half4 blitVectorFragment(
         half r = half(dotRadii[idx]);
         alpha = r > 0.0h ? smoothstep(aa, -aa, length(q) - r) : 0.0h;
     }
+    if ((pair.x >> 24u) > glyphBits) return packedTone(pair, alpha, covers);
     return half4(mix(bgAng.rgb, inkIdx.rgb, alpha), 1.0h);
-}
-
-// The legacy density ramp starts with a space. Follow its stroke angle with
-// a dash, colon or dot when rendering text, including previously cached cells.
-inline uint textGlyph(uint index, uint angle) {
-    if (index != 0u) return min(index, 41u);
-    uint fromHorizontal = min(angle, 255u - angle);
-    return fromHorizontal < 32u ? 3u : (fromHorizontal >= 96u ? 2u : 1u);
-}
-
-// Preserve the cell colour wherever there is room for a light stroke.
-// Close to white, give the background just enough headroom for the stroke.
-inline void ensureTextContrast(thread float3& ink, thread float3& base) {
-    float brightness = luma709(base);
-    float minimum = mix(0.11f, 0.06f, brightness);
-    float deficit = minimum - luma709(ink - base);
-    if (deficit <= 0.0f) return;
-    // Compress just the highlights so neighbouring whites retain their gradation.
-    base -= min(deficit, 0.70f * max(0.0f, brightness - 0.90f));
-    ink = saturate(ink + max(0.0f, minimum - luma709(ink - base)));
-    base = saturate(base - max(0.0f, minimum - luma709(ink - base)));
 }
 
 // At native resolution every pixel center is at least half a pixel from a cell edge.
 fragment half4 blitNativeCharsFragment(
     FullscreenOut in [[stage_in]],
     constant BlitUniforms& u [[buffer(0)]],
+    constant float* covers [[buffer(3)]],
     device const uint2* packedCells [[buffer(2)]],
     texture2d<half, access::read> atlas [[texture(1)]]
 ) {
@@ -881,8 +922,9 @@ fragment half4 blitNativeCharsFragment(
     uint2 cell = uint2(in.position.xy * u.invCellDrawable);
     uint2 local = pixel - cell * uint2(u.atlasCellW, u.atlasCellH);
     uint2 pair = packedCells[u.frameCellOffset + cell.y * u.cols + cell.x];
-    uint idx = textGlyph(pair.x >> 24u, pair.y >> 24u);
+    uint idx = textGlyph((pair.x >> 24u) & glyphBits, pair.y >> 24u);
     half mask = atlas.read(uint2(idx * u.atlasCellW + local.x, u.atlasCellH - 1u - local.y)).r;
+    if ((pair.x >> 24u) > glyphBits) return packedTone(pair, mask, covers);
     float3 ink = unpack_unorm4x8_to_float(pair.x).rgb;
     float3 base = unpack_unorm4x8_to_float(pair.y).rgb;
     ensureTextContrast(ink, base);
@@ -892,6 +934,7 @@ fragment half4 blitNativeCharsFragment(
 fragment half4 blitCharsFragment(
     FullscreenOut in [[stage_in]],
     constant BlitUniforms& u [[buffer(0)]],
+    constant float* covers [[buffer(3)]],
     device const uint2* packedCells [[buffer(2)]],
     texture2d<half, access::sample> tCharsAtlas [[texture(1)]]
 ) {
@@ -900,7 +943,7 @@ fragment half4 blitCharsFragment(
     float2 frac = fract(cellF);
 
     uint2 pair = packedCells[u.frameCellOffset + uint(cell.y) * u.cols + uint(cell.x)];
-    uint idx = textGlyph(pair.x >> 24u, pair.y >> 24u);
+    uint idx = textGlyph((pair.x >> 24u) & glyphBits, pair.y >> 24u);
 
     half m;
     if (u.isExactAtlas != 0u) {
@@ -919,6 +962,7 @@ fragment half4 blitCharsFragment(
         float vCoord = (ch - gy) / ch;
         m = tCharsAtlas.sample(linSampler, float2(uCoord, vCoord)).r;
     }
+    if ((pair.x >> 24u) > glyphBits) return packedTone(pair, m, covers);
     float3 ink = unpack_unorm4x8_to_float(pair.x).rgb;
     float3 base = unpack_unorm4x8_to_float(pair.y).rgb;
     ensureTextContrast(ink, base);
@@ -991,7 +1035,14 @@ kernel void breezeColoursKernel(
             peak = max(peak, colour);
         }
     }
-    float3 colour = mix(sum / 35.0f, peak, 0.08f);
+    // Restore local contrast once per block. Compress large differences to keep
+    // strong contours from breaking into a mosaic of bright and dark cells.
+    float3 average = sum / float(cellSamples);
+    float3 wide = photo.sample(areaSampler, source, level(mipLevel + 3.3f)).rgb;
+    float3 centreSignal = photo.sample(areaSampler, source, level(mipLevel + 1.45f)).rgb;
+    float local = luma709(average - wide) + 0.45f * luma709(centreSignal - average);
+    float gain = smoothstep(0.012f, 0.06f, abs(local));
+    float3 colour = saturate(mix(average, peak, 0.045f) + local * gain * 0.38f / (1.0f + 6.0f * abs(local)));
     colour *= mix(float3(0.94f, 0.96f, 0.985f), float3(1.095f, 1.075f, 1.01f), breeze.crestSheen);
     colour = saturate(mix(float3(luma709(colour)), colour, 1.12f) * 1.035f);
     uint address = (sampleIndex.z * settings.rows + sampleIndex.y) * settings.cols + sampleIndex.x;
@@ -1017,17 +1068,8 @@ kernel void unpackBreezeCellsKernel(
     uint packed = packedColours[offsets.x + index];
     float3 colour = float3(uint3(packed, packed >> 10u, packed >> 20u) & 1023u) / 1023.0f;
     float2 centre = (float2(gid) + 0.5f) * settings.cellStepUv;
-    float luma = luma709(colour);
-    float2 radius = (centre - 0.5f) * float2(1.15f, 0.85f);
-    float vignette = 1.0f - 0.22f * pow(saturate(dot(radius, radius) * 2.4f), 1.6f);
-    float3 mean = colour * (0.82f + 0.17f * smoothstep(0.15f, 0.7f, luma));
-    float boost = mix(settings.glyphBoost, settings.highlightBoost, smoothstep(0.2f, 0.7f, luma));
-    float3 ink = colour * min(boost, 1.0f / max(max(colour.r, colour.g), max(colour.b, 1e-4f)));
-    float shoulder = smoothstep(0.75f, 1.0f, max(ink.r, max(ink.g, ink.b)));
-    ink = mix(ink, luma709(ink) * float3(1.04f, 1.0f, 0.82f), 0.35f * shoulder);
-    ink = saturate(ink * vignette);
-    mean *= vignette;
-    ensureTextContrast(ink, mean);
+    float3 ink, mean;
+    cellColours(colour, centre, settings.glyphBoost, settings.highlightBoost, ink, mean);
     cells[offsets.y + index] = uint2(pack_float_to_unorm4x8(float4(ink, 0.0f)),
                                      pack_float_to_unorm4x8(float4(mean, 0.0f)));
 }
@@ -1041,8 +1083,8 @@ kernel void collectBreezeGlyphsKernel(
     uint2 grid [[threads_per_grid]]
 ) {
     uint index = uint(round(packed.read(uint2(cell.x * 2, cell.y)).a * 255.0f));
-    uint angle = uint(round(packed.read(uint2(cell.x * 2 + 1, cell.y)).a * 255.0f));
-    glyphs[frameOffset + cell.y * grid.x + cell.x] = uchar(textGlyph(index, angle));
+    glyphs[frameOffset + cell.y * grid.x + cell.x] =
+        uchar(index >= densityStroke ? (index & glyphBits) : index);
 }
 
 struct BreezePlayback {
@@ -1076,12 +1118,14 @@ fragment half4 blitBreezeFragment(
     half3 mean = mix(unpack_unorm4x8_to_half(current.y).rgb, unpack_unorm4x8_to_half(next.y).rgb, blend);
 
     // Only colour interpolates. Every pixel of the cell uses the same single glyph.
-    uint glyph = glyphs[playback.glyphOffset + address];
+    uint code = glyphs[playback.glyphOffset + address];
+    uint glyph = code & glyphBits;
     uint2 dimensions = uint2(playback.cellWidth, atlas.get_height());
     uint2 local = uint2(fract(position) * float2(dimensions));
     local.y = dimensions.y - 1u - local.y;
     half mask = atlas.read(local + uint2(glyph * dimensions.x, 0)).r;
-    half3 colour = mean + (ink - mean) * mask;
+    half luminance = dot(mean, half3(0.2126h, 0.7152h, 0.0722h));
+    half3 colour = glyphTone(mean, ink, luminance, mask, code);
     if (playback.cellWidth == 5u) return half4(colour, 1.0h);
 
     // The first stored vector is centred on cell zero. Wrap only the time axis at the loop seam.
@@ -1092,8 +1136,8 @@ fragment half4 blitBreezeFragment(
     float2 source = position * float2(dimensions) - displacement;
     constexpr sampler linearPixel(coord::pixel, address::clamp_to_edge, filter::linear);
     half detail = details.sample(linearPixel, source * 0.5f).r * half(detailRange);
-    // Keep headroom for the ink in highlights and the signed atlas in deep shadows.
-    half luminance = dot(mean, half3(0.2126h, 0.7152h, 0.0722h));
-    detail = clamp(detail, -0.75h * luminance, max(0.0h, 0.93h - luminance));
-    return half4(colour + detail, 1.0h);
+    // Keep a faint contour between letters and concentrate detail on the strokes.
+    half weight = smoothstep(0.0h, 0.76h, mask);
+    detail = clamp(detail, -0.75h * luminance, max(0.0h, 0.95h - luminance));
+    return half4(colour + detail * (0.27h + 0.86h * weight), 1.0h);
 }
